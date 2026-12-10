@@ -43,6 +43,8 @@ actions!(
         // per-hunk
         /// Toggles the staged state of the hunk or status entry at cursor.
         ToggleStaged,
+        /// Toggles the staged state of the current or selected diff lines.
+        ToggleLineStaged,
         /// Stage status entries between an anchor entry and the cursor.
         StageRange,
         /// Stages the current hunk and moves to the next one.
@@ -61,6 +63,8 @@ actions!(
         Blame,
         /// Shows the git history for the selected file, folder, or project.
         FileHistory,
+        /// Opens the unified File Timeline (Git commits + Local History snapshots) for the current file.
+        OpenFileTimeline,
         /// Opens a permalink for the selected file on its Git hosting provider.
         OpenFilePermalink,
         /// Copies a permalink for the selected file on its Git hosting provider.
@@ -113,6 +117,8 @@ actions!(
         FetchFrom,
         /// Creates a new commit with staged changes.
         Commit,
+        /// Creates a new commit and pushes it to the remote repository.
+        CommitAndPush,
         /// Runs the next commit with `git commit --no-verify`.
         SkipHooks,
         /// Amends the last commit with staged changes.

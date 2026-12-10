@@ -1,10 +1,12 @@
 use std::ops::Range;
 
+use collections::HashSet;
 use gpui::{
     App, FontStyle, FontWeight, StrikethroughStyle, TextAlign, TextStyleRefinement, UnderlineStyle,
+    Window,
 };
 use pulldown_cmark::Alignment;
-use ui::prelude::*;
+use ui::{ScrollAxes, Scrollbars, WithScrollbar, prelude::*};
 
 use crate::html::html_parser::{
     HtmlHighlightStyle, HtmlImage, HtmlParagraph, HtmlParagraphChunk, ParsedHtmlBlock,
@@ -42,6 +44,8 @@ impl MarkdownElement {
         block: &ParsedHtmlBlock,
         builder: &mut MarkdownElementBuilder,
         markdown_end: usize,
+        table_ids: &mut HashSet<usize>,
+        window: &mut Window,
         cx: &mut App,
     ) {
         let mut source_allocator = HtmlSourceAllocator::new(block.source_range.clone());
@@ -50,6 +54,8 @@ impl MarkdownElement {
             &mut source_allocator,
             builder,
             markdown_end,
+            table_ids,
+            window,
             cx,
         );
     }
@@ -60,10 +66,20 @@ impl MarkdownElement {
         source_allocator: &mut HtmlSourceAllocator,
         builder: &mut MarkdownElementBuilder,
         markdown_end: usize,
+        table_ids: &mut HashSet<usize>,
+        window: &mut Window,
         cx: &mut App,
     ) {
         for element in elements {
-            self.render_html_element(element, source_allocator, builder, markdown_end, cx);
+            self.render_html_element(
+                element,
+                source_allocator,
+                builder,
+                markdown_end,
+                table_ids,
+                window,
+                cx,
+            );
         }
     }
 
@@ -73,6 +89,8 @@ impl MarkdownElement {
         source_allocator: &mut HtmlSourceAllocator,
         builder: &mut MarkdownElementBuilder,
         markdown_end: usize,
+        table_ids: &mut HashSet<usize>,
+        window: &mut Window,
         cx: &mut App,
     ) {
         let Some(source_range) = element.source_range() else {
@@ -114,7 +132,15 @@ impl MarkdownElement {
                 self.pop_markdown_heading(builder);
             }
             ParsedHtmlElement::List(list) => {
-                self.render_html_list(list, source_allocator, builder, markdown_end, cx);
+                self.render_html_list(
+                    list,
+                    source_allocator,
+                    builder,
+                    markdown_end,
+                    table_ids,
+                    window,
+                    cx,
+                );
             }
             ParsedHtmlElement::BlockQuote(block_quote) => {
                 self.push_markdown_block_quote(
@@ -128,12 +154,64 @@ impl MarkdownElement {
                     source_allocator,
                     builder,
                     markdown_end,
+                    table_ids,
+                    window,
                     cx,
                 );
                 self.pop_markdown_block_quote(builder);
             }
+            ParsedHtmlElement::Details(details) => {
+                let theme = self.style.effective_theme(cx).clone();
+                let is_open = self
+                    .markdown
+                    .read(cx)
+                    .is_details_open(details.source_range.start, details.open);
+                self.push_details_container(builder, &details.source_range, markdown_end, &theme);
+                self.push_details_summary_header(
+                    builder,
+                    details.source_range.start,
+                    is_open,
+                    &details.source_range,
+                    markdown_end,
+                    &theme,
+                );
+                if let Some(summary) = &details.summary {
+                    self.render_html_paragraph(
+                        summary,
+                        source_allocator,
+                        builder,
+                        cx,
+                        markdown_end,
+                    );
+                } else {
+                    builder.push_text("Details", details.source_range.start..details.source_range.start);
+                }
+                self.pop_details_summary_header(builder);
+                if is_open && !details.children.is_empty() {
+                    self.push_details_body(builder, &details.source_range, markdown_end, &theme);
+                    self.render_html_elements(
+                        &details.children,
+                        source_allocator,
+                        builder,
+                        markdown_end,
+                        table_ids,
+                        window,
+                        cx,
+                    );
+                    builder.pop_div();
+                }
+                builder.pop_div();
+            }
             ParsedHtmlElement::Table(table) => {
-                self.render_html_table(table, source_allocator, builder, markdown_end, cx);
+                self.render_html_table(
+                    table,
+                    source_allocator,
+                    builder,
+                    markdown_end,
+                    table_ids,
+                    window,
+                    cx,
+                );
             }
             ParsedHtmlElement::Image(image) => {
                 self.render_html_image(image, builder, cx);
@@ -147,6 +225,8 @@ impl MarkdownElement {
         source_allocator: &mut HtmlSourceAllocator,
         builder: &mut MarkdownElementBuilder,
         markdown_end: usize,
+        table_ids: &mut HashSet<usize>,
+        window: &mut Window,
         cx: &mut App,
     ) {
         builder.push_div(div().pl_2p5(), &list.source_range, markdown_end);
@@ -174,6 +254,8 @@ impl MarkdownElement {
                 source_allocator,
                 builder,
                 markdown_end,
+                table_ids,
+                window,
                 cx,
             );
             self.pop_markdown_list_item(builder);
@@ -188,6 +270,8 @@ impl MarkdownElement {
         source_allocator: &mut HtmlSourceAllocator,
         builder: &mut MarkdownElementBuilder,
         markdown_end: usize,
+        table_ids: &mut HashSet<usize>,
+        window: &mut Window,
         cx: &mut App,
     ) {
         if let Some(caption) = &table.caption {
@@ -210,14 +294,24 @@ impl MarkdownElement {
             return;
         }
 
-        let colors = self.style.effective_theme(cx).colors();
-        let border_color = colors.border;
-        let header_background = colors.title_bar_background;
-        let alternating_row_background = colors.panel_background;
+        let theme = self.style.effective_theme(cx).clone();
+        let colors = theme.colors();
+        let minimal_table = self.style.table_minimal_style;
+        let border_color = self.style.resolved_table_border_color(colors);
+        let header_background = self.style.resolved_table_header_background(colors);
+        let alternating_row_background = self.style.resolved_table_striped_row_background(colors);
         let total_rows = table.header.len() + table.body.len();
         let mut grid_occupied = vec![vec![false; max_column_count]; total_rows];
+        let table_scroll_handle = self.markdown.update(cx, |markdown, _| {
+            markdown.table_scroll_handle(table.source_range.start)
+        });
+        table_ids.insert(table.source_range.start);
 
-        builder.push_div(div().flex(), &table.source_range, markdown_end);
+        builder.push_div(
+            div().flex().min_w_0(),
+            &table.source_range,
+            markdown_end,
+        );
         builder.push_div(
             div()
                 .id(("html-table", table.source_range.start))
@@ -230,11 +324,25 @@ impl MarkdownElement {
                 .when(!self.style.table_columns_min_size, |this| {
                     this.grid_cols_max_content(max_column_count as u16)
                 })
-                .mb_2()
-                .border(px(1.5))
+                .when(minimal_table, |this| {
+                    this.mb_4().border_1().rounded_md().text_size(rems(0.9))
+                })
+                .when(!minimal_table, |this| {
+                    this.mb_2().border(px(1.5)).rounded_sm()
+                })
                 .border_color(border_color)
-                .rounded_sm()
-                .overflow_hidden(),
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .track_scroll(&table_scroll_handle)
+                .custom_scrollbars(
+                    Scrollbars::new(ScrollAxes::Horizontal)
+                        .id(("html-table-scrollbar", table.source_range.start))
+                        .tracked_scroll_handle(&table_scroll_handle)
+                        .theme(theme)
+                        .notify_content(),
+                    window,
+                    cx,
+                ),
             &table.source_range,
             markdown_end,
         );
@@ -271,11 +379,11 @@ impl MarkdownElement {
                     .row_span(cell.row_span.min(total_rows - row_index) as u16)
                     .flex()
                     .flex_col()
-                    .when(column_index > 0, |this| this.border_l_1())
+                    .when(!minimal_table && column_index > 0, |this| this.border_l_1())
                     .when(row_index > 0, |this| this.border_t_1())
                     .border_color(border_color)
-                    .px_2()
-                    .py_1()
+                    .px(self.style.table_cell_padding.x)
+                    .py(self.style.table_cell_padding.y)
                     .h_full()
                     .when(cell.is_header, |this| this.bg(header_background))
                     .when(!cell.is_header && row_index % 2 == 1, |this| {
@@ -338,7 +446,7 @@ impl MarkdownElement {
                 builder.push_div(
                     div()
                         .debug_selector(|| format!("html_table_cell_{row_index}_{column_index}"))
-                        .when(column_index > 0, |this| this.border_l_1())
+                        .when(!minimal_table && column_index > 0, |this| this.border_l_1())
                         .when(row_index > 0, |this| this.border_t_1())
                         .border_color(border_color)
                         .when(row_index % 2 == 1, |this| {
@@ -416,11 +524,15 @@ impl MarkdownElement {
 
             let mut refinement = TextStyleRefinement::default();
             let mut has_refinement = false;
+            let mut is_highlighted = false;
 
             for (highlight_range, style) in &text.highlights {
                 if highlight_range.start < end && highlight_range.end > start {
                     apply_html_highlight_style(&mut refinement, style);
                     has_refinement = true;
+                    if style.highlight {
+                        is_highlighted = true;
+                    }
                 }
             }
 
@@ -447,7 +559,11 @@ impl MarkdownElement {
                 builder.push_text_style(refinement);
             }
 
-            builder.push_text(&text_contents[start..end], source_start..source_end);
+            if is_highlighted {
+                builder.push_highlight_chip_text(&text_contents[start..end], source_start..source_end);
+            } else {
+                builder.push_text(&text_contents[start..end], source_start..source_end);
+            }
 
             if has_refinement {
                 builder.pop_text_style();

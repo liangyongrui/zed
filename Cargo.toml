@@ -131,6 +131,7 @@ members = [
     "crates/managed_resources",
     "crates/markdown",
     "crates/markdown_preview",
+    "crates/math_render",
     "crates/menu",
     "crates/mermaid_render",
     "crates/migrator",
@@ -398,6 +399,7 @@ lsp_locations = { path = "crates/lsp_locations" }
 managed_resources = { path = "crates/managed_resources" }
 markdown = { path = "crates/markdown" }
 markdown_preview = { path = "crates/markdown_preview" }
+math_render = { path = "crates/math_render" }
 menu = { path = "crates/menu" }
 mermaid_render = { path = "crates/mermaid_render" }
 migrator = { path = "crates/migrator" }

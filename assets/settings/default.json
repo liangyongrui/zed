@@ -1179,6 +1179,11 @@
     // Choices: expanded, collapsed
     // Default: expanded
     "commit_editor": "expanded",
+    // Whether committing uses the Git staging area or direct file checkboxes.
+    //
+    // Choices: staging_area, checkboxes
+    // Default: staging_area
+    "commit_mode": "staging_area",
   },
   "agent": {
     // Whether to include project rules files (AGENTS.md, CLAUDE.md, .rules, etc.)
@@ -1759,7 +1764,7 @@
   "disable_ai": false,
   // Automatically update Zed. This setting may be ignored on Linux if
   // installed through a package manager.
-  "auto_update": true,
+  "auto_update": false,
   // How to render LSP `textDocument/documentColor` colors in the editor.
   //
   // Possible values:

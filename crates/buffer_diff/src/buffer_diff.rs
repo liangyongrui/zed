@@ -48,6 +48,25 @@ pub trait DiffOperations {
         _cx: &mut App,
     ) {
     }
+    fn supports_line_staging(&self) -> bool {
+        false
+    }
+    fn stage_lines(
+        &self,
+        _diff: Entity<BufferDiff>,
+        _buffer: Option<Entity<language::Buffer>>,
+        _row_range: RangeInclusive<u32>,
+        _cx: &mut App,
+    ) {
+    }
+    fn unstage_lines(
+        &self,
+        _diff: Entity<BufferDiff>,
+        _buffer: Option<Entity<language::Buffer>>,
+        _row_range: RangeInclusive<u32>,
+        _cx: &mut App,
+    ) {
+    }
 }
 
 pub struct RestoreDiffOperations;
@@ -80,6 +99,10 @@ impl DiffOperations for TestDiffOperations {
     }
 
     fn supports_restore(&self) -> bool {
+        true
+    }
+
+    fn supports_line_staging(&self) -> bool {
         true
     }
 }
@@ -1025,6 +1048,215 @@ impl BufferDiffSnapshot {
         }
 
         (Some(edits), pending)
+    }
+
+    /// Computes a single index byte-range replacement that stages only `selected_rows`
+    /// (worktree buffer row indices) within an unstaged `hunk` (index-vs-worktree).
+    pub fn compute_unstaged_line_index_edit(
+        &self,
+        hunk: &DiffHunk,
+        selected_rows: RangeInclusive<u32>,
+        buffer: &text::BufferSnapshot,
+    ) -> Option<(Range<usize>, Arc<str>)> {
+        let hunk_start_row = hunk.range.start.row;
+        let hunk_end_row = if hunk.range.end.column > 0 {
+            hunk.range.end.row + 1
+        } else {
+            hunk.range.end.row
+        };
+        let worktree_range = hunk.buffer_range.to_offset(buffer);
+        let worktree_text: String = buffer.text_for_range(worktree_range).collect();
+
+        // Pure deletion or full-hunk selection stages the whole hunk directly.
+        if hunk_end_row <= hunk_start_row
+            || (*selected_rows.start() <= hunk_start_row && *selected_rows.end() + 1 >= hunk_end_row)
+        {
+            return Some((hunk.diff_base_byte_range.clone(), Arc::from(worktree_text)));
+        }
+
+        let selected_start = (*selected_rows.start()).max(hunk_start_row);
+        let selected_end = (*selected_rows.end()).min(hunk_end_row - 1);
+        if selected_start > selected_end {
+            return None;
+        }
+
+        let base_text: String = self
+            .base_text
+            .text_for_range(hunk.diff_base_byte_range.clone())
+            .collect();
+        let base_lines: Vec<&str> = base_text.split_inclusive('\n').collect();
+        let worktree_lines: Vec<&str> = worktree_text.split_inclusive('\n').collect();
+        if worktree_lines.is_empty() {
+            return None;
+        }
+
+        let relative_start = (selected_start - hunk_start_row) as usize;
+        let relative_end = ((selected_end - hunk_start_row) as usize + 1).min(worktree_lines.len());
+        if relative_start >= relative_end {
+            return None;
+        }
+
+        let mut replacement = String::new();
+        if base_lines.is_empty() {
+            for line in &worktree_lines[relative_start..relative_end] {
+                replacement.push_str(line);
+            }
+        } else {
+            let prefix_end = relative_start.min(base_lines.len());
+            for line in &base_lines[..prefix_end] {
+                replacement.push_str(line);
+            }
+            for line in &worktree_lines[relative_start..relative_end] {
+                replacement.push_str(line);
+            }
+            if relative_end < worktree_lines.len() && relative_end < base_lines.len() {
+                for line in &base_lines[relative_end..] {
+                    replacement.push_str(line);
+                }
+            }
+        }
+
+        Some((hunk.diff_base_byte_range.clone(), Arc::from(replacement)))
+    }
+
+    /// Computes a single index byte-range replacement that unstages only `selected_rows`
+    /// (index buffer row indices) within a staged `hunk` (HEAD-vs-index).
+    pub fn compute_staged_line_index_edit(
+        &self,
+        hunk: &DiffHunk,
+        selected_rows: RangeInclusive<u32>,
+        index_buffer: &text::BufferSnapshot,
+    ) -> Option<(Range<usize>, Arc<str>)> {
+        let hunk_start_row = hunk.range.start.row;
+        let hunk_end_row = if hunk.range.end.column > 0 {
+            hunk.range.end.row + 1
+        } else {
+            hunk.range.end.row
+        };
+        let index_range = hunk.buffer_range.to_offset(index_buffer);
+        let head_text: String = self
+            .base_text
+            .text_for_range(hunk.diff_base_byte_range.clone())
+            .collect();
+
+        // Pure deletion or full-hunk selection unstages the whole hunk back to HEAD.
+        if hunk_end_row <= hunk_start_row
+            || (*selected_rows.start() <= hunk_start_row && *selected_rows.end() + 1 >= hunk_end_row)
+        {
+            return Some((index_range, Arc::from(head_text)));
+        }
+
+        let selected_start = (*selected_rows.start()).max(hunk_start_row);
+        let selected_end = (*selected_rows.end()).min(hunk_end_row - 1);
+        if selected_start > selected_end {
+            return None;
+        }
+
+        let index_text: String = index_buffer.text_for_range(index_range.clone()).collect();
+        let head_lines: Vec<&str> = head_text.split_inclusive('\n').collect();
+        let index_lines: Vec<&str> = index_text.split_inclusive('\n').collect();
+        if index_lines.is_empty() {
+            return None;
+        }
+
+        let relative_start = (selected_start - hunk_start_row) as usize;
+        let relative_end = ((selected_end - hunk_start_row) as usize + 1).min(index_lines.len());
+        if relative_start >= relative_end {
+            return None;
+        }
+
+        let mut replacement = String::new();
+        for line in &index_lines[..relative_start] {
+            replacement.push_str(line);
+        }
+        if !head_lines.is_empty() {
+            let head_start = relative_start.min(head_lines.len());
+            let head_end = if relative_end >= index_lines.len() {
+                head_lines.len()
+            } else {
+                relative_end.min(head_lines.len())
+            };
+            for line in &head_lines[head_start..head_end] {
+                replacement.push_str(line);
+            }
+        }
+        for line in &index_lines[relative_end..] {
+            replacement.push_str(line);
+        }
+
+        Some((index_range, Arc::from(replacement)))
+    }
+
+    /// Computes a single index byte-range replacement that unstages only `selected_rows`
+    /// (worktree buffer row indices) within an uncommitted `hunk` (HEAD-vs-worktree).
+    pub fn compute_uncommitted_line_index_edit(
+        &self,
+        unstaged_diff: &Self,
+        hunk: &DiffHunk,
+        selected_rows: RangeInclusive<u32>,
+        buffer: &text::BufferSnapshot,
+    ) -> Option<(Range<usize>, Arc<str>)> {
+        let index_range =
+            unstaged_diff.base_text_range_for_buffer_range(hunk.buffer_range.clone(), buffer);
+        let index_text: String = unstaged_diff
+            .base_text
+            .text_for_range(index_range.clone())
+            .collect();
+        let head_text: String = self
+            .base_text
+            .text_for_range(hunk.diff_base_byte_range.clone())
+            .collect();
+
+        let hunk_start_row = hunk.range.start.row;
+        let hunk_end_row = if hunk.range.end.column > 0 {
+            hunk.range.end.row + 1
+        } else {
+            hunk.range.end.row
+        };
+        if hunk_end_row <= hunk_start_row
+            || (*selected_rows.start() <= hunk_start_row && *selected_rows.end() + 1 >= hunk_end_row)
+        {
+            return Some((index_range, Arc::from(head_text)));
+        }
+
+        let selected_start = (*selected_rows.start()).max(hunk_start_row);
+        let selected_end = (*selected_rows.end()).min(hunk_end_row - 1);
+        if selected_start > selected_end {
+            return None;
+        }
+
+        let index_lines: Vec<&str> = index_text.split_inclusive('\n').collect();
+        let head_lines: Vec<&str> = head_text.split_inclusive('\n').collect();
+        if index_lines.is_empty() {
+            return Some((index_range, Arc::from(head_text)));
+        }
+
+        let relative_start = (selected_start - hunk_start_row) as usize;
+        let relative_end = ((selected_end - hunk_start_row) as usize + 1).min(index_lines.len());
+        if relative_start >= relative_end {
+            return None;
+        }
+
+        let mut replacement = String::new();
+        for line in &index_lines[..relative_start] {
+            replacement.push_str(line);
+        }
+        if !head_lines.is_empty() {
+            let head_start = relative_start.min(head_lines.len());
+            let head_end = if relative_end >= index_lines.len() {
+                head_lines.len()
+            } else {
+                relative_end.min(head_lines.len())
+            };
+            for line in &head_lines[head_start..head_end] {
+                replacement.push_str(line);
+            }
+        }
+        for line in &index_lines[relative_end..] {
+            replacement.push_str(line);
+        }
+
+        Some((index_range, Arc::from(replacement)))
     }
 }
 
@@ -4400,5 +4632,67 @@ mod tests {
         let snapshot = diff.update(cx, |diff, cx| diff.snapshot(cx));
         snapshot.buffer_point_to_base_text_range(Point::new(0, 0), &buffer_snapshot);
         snapshot.buffer_point_to_base_text_range(Point::new(1, 0), &buffer_snapshot);
+    }
+
+    #[gpui::test]
+    async fn test_compute_line_level_stage_and_unstage_edits(cx: &mut gpui::TestAppContext) {
+        // 1. Partial stage of an added hunk: stage only row 2 out of added rows 1..=3.
+        let base_text = "alpha\nomega\n";
+        let worktree_text = "alpha\nadd1\nadd2\nadd3\nomega\n";
+        let worktree_buffer = Buffer::new(
+            ReplicaId::LOCAL,
+            BufferId::new(10).unwrap(),
+            worktree_text.to_string(),
+        );
+        let worktree_snapshot = worktree_buffer.snapshot();
+        let diff = cx.new(|cx| BufferDiff::new(&worktree_snapshot, None, None, cx));
+        diff.update(cx, |diff, cx| {
+            diff.set_base_text(Some(Arc::from(base_text)), worktree_snapshot.clone(), cx)
+        })
+        .await;
+        let snapshot = diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+        let hunks: Vec<_> = snapshot.hunks(&worktree_snapshot).collect();
+        assert_eq!(hunks.len(), 1);
+
+        let (edit_range, replacement) = snapshot
+            .compute_unstaged_line_index_edit(&hunks[0], 2..=2, &worktree_snapshot)
+            .expect("should compute partial add edit");
+        let mut next_index = base_text.to_string();
+        next_index.replace_range(edit_range, &replacement);
+        assert_eq!(next_index, "alpha\nadd2\nomega\n");
+
+        // 2. Partial stage of a modified hunk: stage only middle modified line (row 2).
+        let base_mod = "top\nold1\nold2\nold3\nbottom\n";
+        let worktree_mod = "top\nnew1\nnew2\nnew3\nbottom\n";
+        let mod_buffer = Buffer::new(
+            ReplicaId::LOCAL,
+            BufferId::new(11).unwrap(),
+            worktree_mod.to_string(),
+        );
+        let mod_snapshot = mod_buffer.snapshot();
+        let mod_diff = cx.new(|cx| BufferDiff::new(&mod_snapshot, None, None, cx));
+        mod_diff
+            .update(cx, |diff, cx| {
+                diff.set_base_text(Some(Arc::from(base_mod)), mod_snapshot.clone(), cx)
+            })
+            .await;
+        let mod_diff_snapshot = mod_diff.read_with(cx, |diff, cx| diff.snapshot(cx));
+        let mod_hunks: Vec<_> = mod_diff_snapshot.hunks(&mod_snapshot).collect();
+        assert_eq!(mod_hunks.len(), 1);
+
+        let (mod_range, mod_replacement) = mod_diff_snapshot
+            .compute_unstaged_line_index_edit(&mod_hunks[0], 2..=2, &mod_snapshot)
+            .expect("should compute partial modify edit");
+        let mut staged_result = base_mod.to_string();
+        staged_result.replace_range(mod_range, &mod_replacement);
+        assert_eq!(staged_result, "top\nold1\nnew2\nold3\nbottom\n");
+
+        // 3. Partial unstage of a staged modified hunk: unstage row 2 back to HEAD.
+        let (unstage_range, unstage_replacement) = mod_diff_snapshot
+            .compute_staged_line_index_edit(&mod_hunks[0], 2..=2, &mod_snapshot)
+            .expect("should compute partial unstage edit");
+        let mut unstaged_result = worktree_mod.to_string();
+        unstaged_result.replace_range(unstage_range, &unstage_replacement);
+        assert_eq!(unstaged_result, "top\nnew1\nold2\nnew3\nbottom\n");
     }
 }

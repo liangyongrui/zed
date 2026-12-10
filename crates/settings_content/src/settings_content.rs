@@ -1001,6 +1001,11 @@ pub struct GitPanelSettingsContent {
     ///
     /// Default: expanded
     pub commit_editor: Option<GitPanelCommitEditor>,
+
+    /// Whether committing uses the Git staging area or direct file checkboxes.
+    ///
+    /// Default: staging_area
+    pub commit_mode: Option<GitPanelCommitMode>,
 }
 
 #[with_fallible_options]
@@ -1033,6 +1038,29 @@ pub enum GitPanelCommitEditor {
     Expanded,
     /// Hide the commit message editor, leaving only the commit button row.
     Collapsed,
+}
+
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    PartialEq,
+    Eq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum GitPanelCommitMode {
+    /// Stage changes into the Git index before committing.
+    #[default]
+    StagingArea,
+    /// Select files with checkboxes and stage them automatically on commit.
+    Checkboxes,
 }
 
 #[derive(

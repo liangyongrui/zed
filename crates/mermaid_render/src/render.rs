@@ -31,7 +31,7 @@ pub fn render_to_svg(
     );
     let label_measurer = Arc::new(LabelMeasurer {
         svg_renderer: svg_renderer.clone(),
-        font_family: theme.font_family.clone(),
+        font_family: theme.normalized_font_family_string(),
         measurements: Mutex::new(Measurements {
             widths: HashMap::new(),
             remaining_budget: MEASUREMENT_BUDGET,

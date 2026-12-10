@@ -1,30 +1,32 @@
 use std::cmp;
 
+use buffer_diff::DiffHunkStatusKind;
 use collections::{HashMap, HashSet};
 use gpui::{
     AbsoluteLength, AnyElement, App, AvailableSpace, Bounds, Context, DragMoveEvent, Element,
-    Entity, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Length,
-    ParentElement, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement, Window, div,
-    linear_color_stop, linear_gradient, point, px, size,
+    Entity, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Length, MouseButton,
+    ParentElement, PathBuilder, Pixels, StatefulInteractiveElement, Styled, TextStyleRefinement,
+    Window, div, linear_color_stop, linear_gradient, point, px, size,
 };
 use multi_buffer::{Anchor, ExcerptBoundaryInfo};
 use smallvec::smallvec;
-use text::BufferId;
+use text::{BufferId, Point};
 use theme::ActiveTheme;
-use ui::{h_flex, prelude::*, v_flex};
+use ui::{Tooltip, h_flex, prelude::*, v_flex};
 
 use gpui::ContentMask;
 
 use crate::{
     DisplayRow, Editor, EditorSnapshot, EditorStyle, FILE_HEADER_HEIGHT,
     MULTI_BUFFER_EXCERPT_HEADER_HEIGHT, RowExt, StickyHeaderExcerpt,
-    display_map::Block,
+    display_map::{Block, ToDisplayPoint},
     element::{EditorElement, SplitSide, header_jump_data, render_buffer_header},
     scroll::ScrollOffset,
     split::SplittableEditor,
 };
 
-const RESIZE_HANDLE_WIDTH: f32 = 8.0;
+const SPLIT_RIBBON_WIDTH: Pixels = px(26.0);
+const RESTORE_BUTTON_SIZE: Pixels = px(18.0);
 
 #[derive(Debug, Clone)]
 struct DraggedSplitHandle;
@@ -91,45 +93,418 @@ impl SplitEditorView {
     }
 }
 
-fn render_resize_handle(
-    state: &Entity<SplitEditorState>,
+struct SplitDiffRibbonElement {
+    lhs_editor: Entity<Editor>,
+    rhs_editor: Entity<Editor>,
+    split_state: Entity<SplitEditorState>,
+    style: EditorStyle,
     separator_color: Hsla,
-    _window: &mut Window,
-    _cx: &mut App,
-) -> AnyElement {
-    let state_for_click = state.clone();
+}
 
-    div()
-        .id("split-resize-container")
-        .relative()
-        .h_full()
-        .flex_shrink_0()
-        .w(px(1.))
-        .bg(separator_color)
-        .child(
-            div()
-                .id("split-resize-handle")
-                .absolute()
-                .left(px(-RESIZE_HANDLE_WIDTH / 2.0))
-                .w(px(RESIZE_HANDLE_WIDTH))
-                .h_full()
-                .cursor_col_resize()
-                .block_mouse_except_scroll()
-                .on_click(move |event, _, cx| {
-                    if event.click_count() >= 2 {
-                        state_for_click.update(cx, |state, _| {
-                            state.on_double_click();
-                        });
-                    }
-                    cx.stop_propagation();
-                })
-                .on_drag(DraggedSplitHandle, |_, _, _, cx| cx.new(|_| gpui::Empty)),
+impl SplitDiffRibbonElement {
+    fn new(
+        lhs_editor: Entity<Editor>,
+        rhs_editor: Entity<Editor>,
+        split_state: Entity<SplitEditorState>,
+        style: EditorStyle,
+        separator_color: Hsla,
+    ) -> Self {
+        Self {
+            lhs_editor,
+            rhs_editor,
+            split_state,
+            style,
+            separator_color,
+        }
+    }
+
+    fn content_bounds(&self, bounds: Bounds<Pixels>, cx: &App) -> Bounds<Pixels> {
+        let horizontal_scrollbar_height =
+            (self.lhs_editor.read(cx).last_horizontal_scrollbar_visible()
+                || self.rhs_editor.read(cx).last_horizontal_scrollbar_visible())
+            .then_some(self.style.scrollbar_width)
+            .unwrap_or(Pixels::ZERO);
+
+        Bounds::new(
+            bounds.origin,
+            size(
+                bounds.size.width,
+                (bounds.size.height - horizontal_scrollbar_height).max(Pixels::ZERO),
+            ),
         )
-        .into_any_element()
+    }
+
+    fn hunk_y_range(
+        row_range: &std::ops::Range<multi_buffer::MultiBufferRow>,
+        snapshot: &EditorSnapshot,
+        scroll_y: f64,
+        origin_y: Pixels,
+        line_height: Pixels,
+    ) -> (Pixels, Pixels) {
+        let start_display = Point::new(row_range.start.0, 0).to_display_point(snapshot);
+        let end_display = if row_range.end.0 > row_range.start.0 {
+            let last_row = Point::new(row_range.end.0 - 1, 0).to_display_point(snapshot);
+            DisplayRow(last_row.row().0 + 1)
+        } else {
+            start_display.row()
+        };
+        let top_y = origin_y + Pixels::from((start_display.row().0 as f64 - scroll_y) * f64::from(line_height));
+        let bottom_y = origin_y + Pixels::from((end_display.0 as f64 - scroll_y) * f64::from(line_height));
+        (top_y, bottom_y)
+    }
+}
+
+struct RibbonGeometry {
+    lhs_top: Pixels,
+    lhs_bottom: Pixels,
+    rhs_top: Pixels,
+    rhs_bottom: Pixels,
+    fill_color: Hsla,
+    stroke_color: Hsla,
+}
+
+struct SplitDiffRibbonPrepaintState {
+    content_bounds: Bounds<Pixels>,
+    resize_handle: AnyElement,
+    ribbons: Vec<RibbonGeometry>,
+    restore_buttons: Vec<AnyElement>,
+}
+
+impl Element for SplitDiffRibbonElement {
+    type RequestLayoutState = ();
+    type PrepaintState = SplitDiffRibbonPrepaintState;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        Some("split-resize-container".into())
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = gpui::Style::default();
+        style.flex_shrink = 0.0;
+        style.size.width = Length::Definite(SPLIT_RIBBON_WIDTH.into());
+        style.size.height = Length::Definite(DefiniteLength::Fraction(1.0));
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let state_for_click = self.split_state.clone();
+        let mut resize_handle = div()
+            .id("split-resize-handle")
+            .size_full()
+            .cursor_col_resize()
+            .block_mouse_except_scroll()
+            .on_click(move |event, _, cx| {
+                if event.click_count() >= 2 {
+                    state_for_click.update(cx, |state, _| {
+                        state.on_double_click();
+                    });
+                }
+                cx.stop_propagation();
+            })
+            .on_drag(DraggedSplitHandle, |_, _, _, cx| cx.new(|_| gpui::Empty))
+            .into_any_element();
+        resize_handle.prepaint_as_root(
+            bounds.origin,
+            size(
+                AvailableSpace::Definite(bounds.size.width),
+                AvailableSpace::Definite(bounds.size.height),
+            ),
+            window,
+            cx,
+        );
+
+        let content_bounds = self.content_bounds(bounds, cx);
+        if content_bounds.size.width <= px(0.) || content_bounds.size.height <= px(0.) {
+            return SplitDiffRibbonPrepaintState {
+                content_bounds,
+                resize_handle,
+                ribbons: Vec::new(),
+                restore_buttons: Vec::new(),
+            };
+        }
+
+        let text_style = TextStyleRefinement {
+            font_size: Some(self.style.text.font_size),
+            line_height: Some(self.style.text.line_height),
+            ..Default::default()
+        };
+
+        let (ribbons, restore_buttons) = window.with_text_style(Some(text_style), |window| {
+            let line_height = window.line_height();
+            let lhs_snapshot = self
+                .lhs_editor
+                .update(cx, |editor, cx| editor.snapshot(window, cx));
+            let rhs_snapshot = self
+                .rhs_editor
+                .update(cx, |editor, cx| editor.snapshot(window, cx));
+            let lhs_scroll_y = lhs_snapshot.scroll_position().y;
+            let rhs_scroll_y = rhs_snapshot.scroll_position().y;
+
+            let can_edit_rhs = !self.rhs_editor.read(cx).read_only(cx);
+            let created_color = cx.theme().status().created;
+            let deleted_color = cx.theme().status().deleted;
+            let modified_color = cx.theme().status().modified;
+            let colors = cx.theme().colors();
+            let hover_bg = colors.ghost_element_hover;
+            let text_muted = colors.text_muted;
+            let text_default = colors.text;
+            let surface_bg = colors.editor_background.opacity(0.92);
+            let border_color = colors.border_variant;
+
+            let clip_margin = line_height * 4.0;
+            let visible_top = content_bounds.top() - clip_margin;
+            let visible_bottom = content_bounds.bottom() + clip_margin;
+
+            let mut ribbons = Vec::new();
+            let mut restore_buttons = Vec::new();
+
+            let lhs_hunks: Vec<_> = lhs_snapshot.buffer_snapshot().diff_hunks().collect();
+            let rhs_hunks: Vec<_> = rhs_snapshot.buffer_snapshot().diff_hunks().collect();
+
+            for (hunk_index, (lhs_hunk, rhs_hunk)) in
+                lhs_hunks.iter().zip(rhs_hunks.iter()).enumerate()
+            {
+                let (lhs_top, lhs_bottom) = Self::hunk_y_range(
+                    &lhs_hunk.row_range,
+                    &lhs_snapshot,
+                    lhs_scroll_y,
+                    content_bounds.origin.y,
+                    line_height,
+                );
+                let (rhs_top, rhs_bottom) = Self::hunk_y_range(
+                    &rhs_hunk.row_range,
+                    &rhs_snapshot,
+                    rhs_scroll_y,
+                    content_bounds.origin.y,
+                    line_height,
+                );
+
+                if lhs_bottom.max(rhs_bottom) < visible_top
+                    || lhs_top.min(rhs_top) > visible_bottom
+                {
+                    continue;
+                }
+
+                let base_color = match rhs_hunk.status.kind {
+                    DiffHunkStatusKind::Added => created_color,
+                    DiffHunkStatusKind::Deleted => deleted_color,
+                    DiffHunkStatusKind::Modified => modified_color,
+                };
+                ribbons.push(RibbonGeometry {
+                    lhs_top,
+                    lhs_bottom,
+                    rhs_top,
+                    rhs_bottom,
+                    fill_color: base_color.opacity(0.22),
+                    stroke_color: base_color.opacity(0.55),
+                });
+
+                let hunk_restorable = can_edit_rhs
+                    && self
+                        .rhs_editor
+                        .read(cx)
+                        .buffer()
+                        .read(cx)
+                        .diff_for(rhs_hunk.buffer_id)
+                        .and_then(|diff| diff.read(cx).operations())
+                        .is_some_and(|operations| operations.supports_restore());
+
+                if hunk_restorable {
+                    let lhs_mid = (lhs_top + lhs_bottom.max(lhs_top + px(2.))) * 0.5;
+                    let rhs_mid = (rhs_top + rhs_bottom.max(rhs_top + px(2.))) * 0.5;
+                    let button_center_y = (lhs_mid + rhs_mid) * 0.5;
+                    if button_center_y >= content_bounds.top()
+                        && button_center_y <= content_bounds.bottom()
+                    {
+                        let rhs_editor = self.rhs_editor.clone();
+                        let restore_range = Point::new(rhs_hunk.row_range.start.0, 0)
+                            ..Point::new(rhs_hunk.row_range.end.0, 0);
+                        let mut button = div()
+                            .id(("split-diff-restore-hunk", hunk_index))
+                            .debug_selector(move || {
+                                format!("split-diff-restore-hunk-{hunk_index}")
+                            })
+                            .w(RESTORE_BUTTON_SIZE)
+                            .h(RESTORE_BUTTON_SIZE)
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(border_color.opacity(0.75))
+                            .bg(surface_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(text_muted)
+                            .hover(move |style| style.bg(hover_bg).text_color(text_default))
+                            .tooltip(Tooltip::text("Restore Hunk"))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                rhs_editor.update(cx, |editor, cx| {
+                                    editor.restore_hunks_in_ranges(
+                                        vec![restore_range.clone()],
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            })
+                            .child("»")
+                            .into_any_element();
+
+                        let button_origin = point(
+                            bounds.center().x - RESTORE_BUTTON_SIZE * 0.5,
+                            button_center_y - RESTORE_BUTTON_SIZE * 0.5,
+                        );
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: content_bounds,
+                            }),
+                            |window| {
+                                button.prepaint_as_root(
+                                    button_origin,
+                                    size(
+                                        AvailableSpace::Definite(RESTORE_BUTTON_SIZE),
+                                        AvailableSpace::Definite(RESTORE_BUTTON_SIZE),
+                                    ),
+                                    window,
+                                    cx,
+                                );
+                            },
+                        );
+                        restore_buttons.push(button);
+                    }
+                }
+            }
+
+            (ribbons, restore_buttons)
+        });
+
+        SplitDiffRibbonPrepaintState {
+            content_bounds,
+            resize_handle,
+            ribbons,
+            restore_buttons,
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bg_color = cx.theme().colors().editor_background;
+        let border_color = self.separator_color.opacity(0.6);
+
+        // Background strip with subtle left/right separator hairlines.
+        window.paint_quad(gpui::quad(
+            bounds,
+            px(0.),
+            bg_color,
+            gpui::Edges {
+                top: px(0.),
+                right: px(1.),
+                bottom: px(0.),
+                left: px(1.),
+            },
+            border_color,
+            gpui::BorderStyle::default(),
+        ));
+
+        prepaint.resize_handle.paint(window, cx);
+
+        let left_x = bounds.left();
+        let right_x = bounds.right();
+        let mid_x = bounds.center().x;
+
+        window.with_content_mask(
+            Some(ContentMask {
+                bounds: prepaint.content_bounds,
+            }),
+            |window| {
+                for ribbon in &prepaint.ribbons {
+                    let lhs_top = ribbon.lhs_top;
+                    let lhs_bottom = ribbon.lhs_bottom.max(lhs_top + px(2.));
+                    let rhs_top = ribbon.rhs_top;
+                    let rhs_bottom = ribbon.rhs_bottom.max(rhs_top + px(2.));
+
+                    let mut fill_builder = PathBuilder::fill();
+                    fill_builder.move_to(point(left_x, lhs_top));
+                    fill_builder.cubic_bezier_to(
+                        point(right_x, rhs_top),
+                        point(mid_x, lhs_top),
+                        point(mid_x, rhs_top),
+                    );
+                    fill_builder.line_to(point(right_x, rhs_bottom));
+                    fill_builder.cubic_bezier_to(
+                        point(left_x, lhs_bottom),
+                        point(mid_x, rhs_bottom),
+                        point(mid_x, lhs_bottom),
+                    );
+                    fill_builder.close();
+                    if let Ok(path) = fill_builder.build() {
+                        window.paint_path(path, ribbon.fill_color);
+                    }
+
+                    let mut top_stroke = PathBuilder::stroke(px(1.));
+                    top_stroke.move_to(point(left_x, lhs_top));
+                    top_stroke.cubic_bezier_to(
+                        point(right_x, rhs_top),
+                        point(mid_x, lhs_top),
+                        point(mid_x, rhs_top),
+                    );
+                    if let Ok(path) = top_stroke.build() {
+                        window.paint_path(path, ribbon.stroke_color);
+                    }
+
+                    let mut bottom_stroke = PathBuilder::stroke(px(1.));
+                    bottom_stroke.move_to(point(left_x, lhs_bottom));
+                    bottom_stroke.cubic_bezier_to(
+                        point(right_x, rhs_bottom),
+                        point(mid_x, lhs_bottom),
+                        point(mid_x, rhs_bottom),
+                    );
+                    if let Ok(path) = bottom_stroke.build() {
+                        window.paint_path(path, ribbon.stroke_color);
+                    }
+                }
+
+                for button in &mut prepaint.restore_buttons {
+                    button.paint(window, cx);
+                }
+            },
+        );
+    }
 }
 
 impl RenderOnce for SplitEditorView {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let splittable_editor = self.splittable_editor.read(cx);
 
         assert!(
@@ -151,7 +526,13 @@ impl RenderOnce for SplitEditorView {
 
         let separator_color = cx.theme().colors().border_variant;
 
-        let resize_handle = render_resize_handle(&self.split_state, separator_color, window, cx);
+        let ribbon = SplitDiffRibbonElement::new(
+            lhs_editor.clone(),
+            rhs_editor.clone(),
+            self.split_state.clone(),
+            self.style.clone(),
+            separator_color,
+        );
 
         let state_for_drag = self.split_state.downgrade();
 
@@ -174,8 +555,8 @@ impl RenderOnce for SplitEditorView {
                         let lhs_needs = lhs_editor_for_order.read(cx).has_autoscroll_request();
                         let rhs_needs = rhs_editor_for_order.read(cx).has_autoscroll_request();
                         match (lhs_needs, rhs_needs) {
-                            (false, true) => smallvec![2, 1, 0],
-                            _ => smallvec![0, 1, 2],
+                            (false, true) => smallvec![2, 0, 1],
+                            _ => smallvec![0, 2, 1],
                         }
                     })
                     .id("split-editor-view")
@@ -200,7 +581,7 @@ impl RenderOnce for SplitEditorView {
                             .overflow_hidden()
                             .child(lhs),
                     )
-                    .child(resize_handle)
+                    .child(ribbon)
                     .child(
                         div()
                             .id("split-editor-right")

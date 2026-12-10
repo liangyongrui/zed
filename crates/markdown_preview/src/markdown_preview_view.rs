@@ -11,8 +11,8 @@ use anyhow::{Context as _, Result};
 use editor::items::open_resolved_target;
 use editor::scroll::Autoscroll;
 use editor::{
-    Editor, EditorEvent, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBufferOffset,
-    SelectionEffects,
+    Editor, EditorEvent, EditorMode, EditorSettingsScrollbarProxy, MAX_TAB_TITLE_LEN, MultiBuffer,
+    MultiBufferOffset, PathKey, SelectionEffects, SizingBehavior,
 };
 use gpui::{
     Action, AnyElement, App, ClipboardItem, Context, Entity, EntityId, EventEmitter, FocusHandle,
@@ -23,7 +23,7 @@ use gpui::{
 use language::{Buffer, LanguageRegistry};
 use markdown::{
     CodeBlockRenderer, CopyButtonVisibility, Markdown, MarkdownElement, MarkdownFont,
-    MarkdownOptions, MarkdownStyle, filter_non_rendered_matches,
+    MarkdownOptions, MarkdownStyle, ParsedHeading, filter_non_rendered_matches,
 };
 use project::search::SearchQuery;
 use project::{Project, ProjectPath, image_store};
@@ -32,7 +32,8 @@ use theme::{SystemAppearance, Theme, ThemeRegistry};
 use theme_settings::ThemeSettings;
 use ui::utils::WithRemSize;
 use ui::{
-    ContextMenu, LinkPreview, ScrollAxes, Scrollbars, WithScrollbar, prelude::*, right_click_menu,
+    ContextMenu, LinkPreview, ScrollAxes, Scrollbars, Tooltip, WithScrollbar, prelude::*,
+    right_click_menu,
 };
 use util::{
     ResultExt,
@@ -56,7 +57,7 @@ use zed_actions::{DecreaseBufferFontSize, IncreaseBufferFontSize, ResetBufferFon
 use crate::markdown_preview_settings::MarkdownPreviewSettings;
 use crate::{
     CloseAndReturnToEditor, OpenFollowingPreview, OpenPreview, OpenPreviewToTheSide, ScrollDown,
-    ScrollDownByItem,
+    ScrollDownByItem, ToggleOutline,
 };
 use crate::{ScrollPageDown, ScrollPageUp, ScrollToBottom, ScrollToTop, ScrollUp, ScrollUpByItem};
 
@@ -86,6 +87,17 @@ pub struct MarkdownPreviewView {
     /// background parse is in flight. Tracked so matches can be invalidated once it lands.
     markdown_parse_pending: bool,
     nav_history: Option<ItemNavHistory>,
+    outline_pinned: bool,
+    outline_hovered: bool,
+    inline_edit: Option<InlineBlockEdit>,
+}
+
+struct InlineBlockEdit {
+    block_index: usize,
+    editor: Entity<Editor>,
+    preview: Entity<Markdown>,
+    _multibuffer: Entity<MultiBuffer>,
+    _subscriptions: Vec<Subscription>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -429,6 +441,9 @@ impl MarkdownPreviewView {
                 mode,
                 markdown_parse_pending: false,
                 nav_history: None,
+                outline_pinned: false,
+                outline_hovered: false,
+                inline_edit: None,
             };
 
             this.set_editor(active_editor, window, cx);
@@ -653,6 +668,9 @@ impl MarkdownPreviewView {
         cx: &mut Context<Self>,
     ) {
         if let Some(state) = &self.active_editor {
+            if wait_for_debounce && self.inline_edit.is_some() {
+                return;
+            }
             // if there is already a task to update the ui and the current task is also debounced (not high priority), do nothing
             if wait_for_debounce && self.pending_update_task.is_some() {
                 return;
@@ -907,7 +925,187 @@ impl MarkdownPreviewView {
             .set_offset(point(offset.x, offset.y - distance));
     }
 
-    fn scroll_page_up(&mut self, _: &ScrollPageUp, _window: &mut Window, cx: &mut Context<Self>) {
+    fn is_inline_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.inline_edit
+            .as_ref()
+            .is_some_and(|edit| edit.editor.focus_handle(cx).is_focused(window))
+    }
+
+    fn start_inline_block_edit(
+        &mut self,
+        block_index: usize,
+        byte_range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(existing) = &self.inline_edit {
+            if existing.block_index == block_index {
+                existing.editor.focus_handle(cx).focus(window, cx);
+                return;
+            }
+        }
+        self.inline_edit = None;
+
+        let Some(active_editor) = self
+            .active_editor
+            .as_ref()
+            .map(|state| state.editor.clone())
+        else {
+            return;
+        };
+        if active_editor.read(cx).read_only(cx) {
+            return;
+        }
+        let Some(buffer) = active_editor.read(cx).buffer().read(cx).as_singleton() else {
+            return;
+        };
+        let (start_point, end_point, capability, buffer_id, initial_block_text) = {
+            let buffer_ref = buffer.read(cx);
+            let snapshot = buffer_ref.snapshot();
+            let buffer_len = snapshot.len();
+            let start = snapshot.clip_offset(byte_range.start.min(buffer_len), language::Bias::Left);
+            let mut end = snapshot
+                .clip_offset(byte_range.end.min(buffer_len), language::Bias::Right)
+                .max(start);
+            while end > start {
+                if let Some(last_char) = snapshot.reversed_chars_at(end).next()
+                    && matches!(last_char, '\n' | '\r')
+                {
+                    end -= last_char.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let block_text: String = snapshot.text_for_range(start..end).collect();
+            (
+                snapshot.offset_to_point(start),
+                snapshot.offset_to_point(end),
+                buffer_ref.capability(),
+                buffer_ref.remote_id(),
+                block_text,
+            )
+        };
+
+        let language_registry = self
+            .workspace
+            .upgrade()
+            .map(|workspace| workspace.read(cx).project().read(cx).languages().clone());
+
+        let preview = cx.new(|cx| {
+            Markdown::new_with_options(
+                SharedString::from(initial_block_text),
+                language_registry,
+                None,
+                MarkdownOptions {
+                    parse_html: true,
+                    render_mermaid_diagrams: true,
+                    parse_heading_slugs: false,
+                    render_metadata_blocks: false,
+                    ..Default::default()
+                },
+                cx,
+            )
+        });
+
+        let multibuffer = cx.new(|_| MultiBuffer::new(capability));
+        let path_key = PathKey::for_buffer(&buffer, cx);
+        multibuffer.update(cx, |multibuffer, cx| {
+            multibuffer.set_excerpts_for_path(
+                path_key,
+                buffer.clone(),
+                [start_point..end_point],
+                0,
+                cx,
+            );
+        });
+
+        let inline_editor = cx.new(|cx| {
+            let mut editor = Editor::new(
+                EditorMode::Full {
+                    scale_ui_elements_with_buffer_font_size: false,
+                    show_active_line_background: false,
+                    sizing_behavior: SizingBehavior::SizeByContent,
+                },
+                multibuffer.clone(),
+                None,
+                window,
+                cx,
+            );
+            editor.disable_header_for_buffer(buffer_id, cx);
+            editor.disable_expand_excerpt_buttons(cx);
+            editor.set_show_gutter(false, cx);
+            editor.set_show_git_diff_gutter(false, cx);
+            editor.set_show_code_actions(false, cx);
+            editor.set_show_wrap_guides(false, cx);
+            editor.set_show_indent_guides(false, cx);
+            editor.disable_mouse_wheel_zoom();
+            editor.disable_scrollbars_and_minimap(window, cx);
+            editor
+        });
+
+        let editor_subscription = cx.subscribe_in(
+            &inline_editor,
+            window,
+            {
+                let preview = preview.clone();
+                move |_this, editor, event: &EditorEvent, window, cx| match event {
+                    EditorEvent::Blurred => {
+                        let view_handle = cx.weak_entity();
+                        // Defer so focus transitions triggered inside `MarkdownElement` mouse
+                        // handlers finish releasing `Entity<Markdown>` before we refresh it.
+                        window.defer(cx, move |window, cx| {
+                            view_handle
+                                .update(cx, |this, cx| {
+                                    this.finish_inline_block_edit(false, window, cx);
+                                })
+                                .log_err();
+                        });
+                    }
+                    EditorEvent::BufferEdited => {
+                        let updated_text = editor.read(cx).text(cx);
+                        preview.update(cx, |markdown, cx| {
+                            markdown.reset(SharedString::from(updated_text), cx);
+                        });
+                    }
+                    _ => {}
+                }
+            },
+        );
+        let preview_subscription = cx.observe(&preview, |_, _, cx| {
+            cx.notify();
+        });
+
+        inline_editor.focus_handle(cx).focus(window, cx);
+        self.inline_edit = Some(InlineBlockEdit {
+            block_index,
+            editor: inline_editor,
+            preview,
+            _multibuffer: multibuffer,
+            _subscriptions: vec![editor_subscription, preview_subscription],
+        });
+        cx.notify();
+    }
+
+    fn finish_inline_block_edit(
+        &mut self,
+        restore_preview_focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.inline_edit.take().is_some() {
+            if restore_preview_focus {
+                self.focus_handle.focus(window, cx);
+            }
+            self.update_markdown_from_active_editor(false, false, window, cx);
+            cx.notify();
+        }
+    }
+
+    fn scroll_page_up(&mut self, _: &ScrollPageUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         let viewport_height = self.scroll_handle.bounds().size.height;
         if viewport_height.is_zero() {
             return;
@@ -920,9 +1118,13 @@ impl MarkdownPreviewView {
     fn scroll_page_down(
         &mut self,
         _: &ScrollPageDown,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         let viewport_height = self.scroll_handle.bounds().size.height;
         if viewport_height.is_zero() {
             return;
@@ -933,6 +1135,10 @@ impl MarkdownPreviewView {
     }
 
     fn scroll_up(&mut self, _: &ScrollUp, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         if let Some(bounds) = self
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
@@ -952,6 +1158,10 @@ impl MarkdownPreviewView {
     }
 
     fn scroll_down(&mut self, _: &ScrollDown, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         if let Some(bounds) = self
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
@@ -973,9 +1183,13 @@ impl MarkdownPreviewView {
     fn scroll_up_by_item(
         &mut self,
         _: &ScrollUpByItem,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         if let Some(bounds) = self
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
@@ -988,9 +1202,13 @@ impl MarkdownPreviewView {
     fn scroll_down_by_item(
         &mut self,
         _: &ScrollDownByItem,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         if let Some(bounds) = self
             .scroll_handle
             .bounds_for_item(self.scroll_handle.top_item())
@@ -1000,7 +1218,11 @@ impl MarkdownPreviewView {
         cx.notify();
     }
 
-    fn scroll_to_top(&mut self, _: &ScrollToTop, _window: &mut Window, cx: &mut Context<Self>) {
+    fn scroll_to_top(&mut self, _: &ScrollToTop, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.scroll_handle.scroll_to_item(0);
         cx.notify();
     }
@@ -1008,11 +1230,280 @@ impl MarkdownPreviewView {
     fn scroll_to_bottom(
         &mut self,
         _: &ScrollToBottom,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_inline_editor_focused(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.scroll_handle.scroll_to_bottom();
         cx.notify();
+    }
+
+    fn toggle_outline(&mut self, _: &ToggleOutline, _window: &mut Window, cx: &mut Context<Self>) {
+        self.outline_pinned = !self.outline_pinned;
+        if !self.outline_pinned {
+            self.outline_hovered = false;
+        }
+        cx.notify();
+    }
+
+    fn heading_level_depth(heading: &ParsedHeading) -> usize {
+        match heading.level.to_string().as_str() {
+            "h1" => 1,
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            _ => 6,
+        }
+    }
+
+    fn active_toc_heading_index(&self, headings: &[ParsedHeading], cx: &App) -> Option<usize> {
+        if headings.is_empty() {
+            return None;
+        }
+        let source_offset = if self.scroll_handle.offset().y < px(-1.) {
+            self.markdown
+                .read(cx)
+                .root_block_start_for_index(self.scroll_handle.top_item())
+                .or(self.active_source_index)
+                .unwrap_or(0)
+        } else {
+            self.active_source_index.unwrap_or(0)
+        };
+        let index = headings
+            .partition_point(|heading| heading.source_range.start <= source_offset)
+            .saturating_sub(1);
+        Some(index.min(headings.len() - 1))
+    }
+
+    fn scroll_to_toc_heading(
+        &mut self,
+        slug: SharedString,
+        source_offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let resolved_offset = self
+            .markdown
+            .update(cx, |markdown, cx| {
+                if !slug.is_empty() {
+                    if let Some(offset) = markdown.scroll_to_heading(&slug, cx) {
+                        return offset;
+                    }
+                }
+                markdown.request_autoscroll_to_source_index(source_offset, cx);
+                source_offset
+            });
+        self.active_source_index = Some(resolved_offset);
+        if let Some(active_editor) = self.active_editor.as_ref() {
+            Self::change_selection_to_source_index(
+                &active_editor.editor,
+                resolved_offset,
+                true,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn render_toc_items(
+        &self,
+        headings: &[ParsedHeading],
+        active_heading_index: Option<usize>,
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = theme.colors();
+        let min_level = headings
+            .iter()
+            .map(Self::heading_level_depth)
+            .min()
+            .unwrap_or(1);
+        let accent = colors.text_accent;
+        let muted = colors.text_muted;
+        let hover_bg = colors.ghost_element_hover;
+
+        v_flex().gap_0p5().children(headings.iter().enumerate().map(
+            |(index, heading)| {
+                let depth = Self::heading_level_depth(heading).saturating_sub(min_level);
+                let is_active = active_heading_index == Some(index);
+                let slug = heading.slug.clone();
+                let source_offset = heading.source_range.start;
+                let text = heading.text.clone();
+
+                div()
+                    .id(("markdown-toc-item", index))
+                    .cursor_pointer()
+                    .w_full()
+                    .py_0p5()
+                    .pr_1p5()
+                    .pl(px(8. + depth as f32 * 12.))
+                    .rounded_sm()
+                    .border_l_2()
+                    .border_color(if is_active {
+                        accent
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_xs()
+                    .text_color(if is_active { accent } else { muted })
+                    .when(is_active, |this| this.font_weight(gpui::FontWeight::MEDIUM))
+                    .hover(move |style| style.bg(hover_bg))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(text)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.scroll_to_toc_heading(slug.clone(), source_offset, window, cx);
+                    }))
+            },
+        ))
+    }
+
+    fn render_toc_sidebar(
+        &self,
+        headings: &[ParsedHeading],
+        active_heading_index: Option<usize>,
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = theme.colors();
+        let sidebar_bg = colors.editor_background.blend(colors.text.opacity(0.02));
+
+        v_flex()
+            .id("markdown-preview-toc-sidebar")
+            .w(px(220.))
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(colors.border_variant)
+            .bg(sidebar_bg)
+            .px_2p5()
+            .py_3()
+            .gap_2()
+            .overflow_y_scroll()
+            .child(
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .px_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(colors.text_muted)
+                            .child("OUTLINE"),
+                    )
+                    .child(
+                        IconButton::new("unpin-markdown-toc", IconName::Close)
+                            .icon_size(IconSize::XSmall)
+                            .tooltip(Tooltip::text("Hide Outline"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_outline(&ToggleOutline, window, cx);
+                            })),
+                    ),
+            )
+            .child(self.render_toc_items(headings, active_heading_index, theme, cx))
+    }
+
+    fn render_floating_toc(
+        &self,
+        headings: &[ParsedHeading],
+        active_heading_index: Option<usize>,
+        theme: &Arc<Theme>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let colors = theme.colors();
+        let min_level = headings
+            .iter()
+            .map(Self::heading_level_depth)
+            .min()
+            .unwrap_or(1);
+
+        div()
+            .id("markdown-preview-toc-floating")
+            .absolute()
+            .top_4()
+            .right_4()
+            .on_hover(cx.listener(|this, hovered, _window, cx| {
+                if this.outline_hovered != *hovered {
+                    this.outline_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .map(|this| {
+                if self.outline_hovered {
+                    this.child(
+                        v_flex()
+                            .id("markdown-preview-toc-popover")
+                            .w(px(220.))
+                            .max_h(px(420.))
+                            .overflow_y_scroll()
+                            .rounded_lg()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.elevated_surface_background)
+                            .shadow_md()
+                            .p_2()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .px_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(colors.text_muted)
+                                            .child("OUTLINE"),
+                                    )
+                                    .child(
+                                        IconButton::new("pin-markdown-toc", IconName::Pin)
+                                            .icon_size(IconSize::XSmall)
+                                            .tooltip(Tooltip::text("Pin Outline Sidebar"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_outline(&ToggleOutline, window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(self.render_toc_items(
+                                headings,
+                                active_heading_index,
+                                theme,
+                                cx,
+                            )),
+                    )
+                } else {
+                    this.child(
+                        v_flex()
+                            .id("markdown-preview-toc-rail")
+                            .p_1p5()
+                            .gap_1()
+                            .items_end()
+                            .rounded_md()
+                            .bg(colors.editor_background.opacity(0.85))
+                            .children(headings.iter().take(16).enumerate().map(
+                                |(index, heading)| {
+                                    let depth = Self::heading_level_depth(heading)
+                                        .saturating_sub(min_level)
+                                        .min(3);
+                                    let bar_width = px(16. - depth as f32 * 3.);
+                                    let is_active = active_heading_index == Some(index);
+                                    div().w(bar_width).h(px(2.)).rounded_full().bg(if is_active {
+                                        colors.text_accent
+                                    } else {
+                                        colors.text_muted.opacity(0.45)
+                                    })
+                                },
+                            )),
+                    )
+                }
+            })
     }
 
     fn close_and_return_to_editor(
@@ -1111,6 +1602,15 @@ impl MarkdownPreviewView {
 
         let markdown_style =
             MarkdownStyle::themed_with_overrides(MarkdownFont::Preview, theme, window, cx);
+        let inline_preview_style = {
+            let mut style = markdown_style.clone();
+            style.prevent_mouse_interaction = true;
+            style
+        };
+        let run_cwd = self
+            .base_directory
+            .clone()
+            .or_else(|| workspace_directory.clone());
 
         let mut markdown_element = MarkdownElement::new(self.markdown.clone(), markdown_style)
             .input_focus_handle(self.focus_handle.clone())
@@ -1123,6 +1623,9 @@ impl MarkdownPreviewView {
             .show_root_block_markers()
             .image_resolver({
                 let base_directory = self.base_directory.clone();
+                let workspace_directory = workspace_directory.clone();
+                let project = project.clone();
+                let source_project_path = source_project_path.clone();
                 move |dest_url, cx| {
                     resolve_preview_image(
                         dest_url,
@@ -1133,6 +1636,19 @@ impl MarkdownPreviewView {
                         PathStyle::local(),
                         cx,
                     )
+                }
+            })
+            .on_run_code_block({
+                let workspace = self.workspace.clone();
+                move |language, code, window, cx| {
+                    spawn_code_block_in_terminal(
+                        language.as_ref(),
+                        code.as_ref(),
+                        run_cwd.clone(),
+                        &workspace,
+                        window,
+                        cx,
+                    );
                 }
             })
             .on_url_click({
@@ -1164,10 +1680,110 @@ impl MarkdownPreviewView {
                 }
             });
 
+        if let Some(edit) = &self.inline_edit {
+            let colors = theme.colors();
+            let border_variant = colors.border_variant;
+            let live_preview_bg = colors.editor_background.blend(colors.text.opacity(0.025));
+            let header = h_flex()
+                .justify_between()
+                .items_center()
+                .pb_1p5()
+                .mb_1p5()
+                .border_b_1()
+                .border_color(border_variant)
+                .child(
+                    Label::new("Editing block · Esc or click outside to finish")
+                        .size(LabelSize::XSmall)
+                        .color(Color::Muted),
+                )
+                .child(
+                    Button::new("markdown-inline-block-done", "Done")
+                        .size(ButtonSize::Compact)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.finish_inline_block_edit(true, window, cx);
+                        })),
+                );
+            let live_preview_has_content = !edit.preview.read(cx).source().trim().is_empty();
+            let live_preview_element = live_preview_has_content.then(|| {
+                let preview_markdown =
+                    MarkdownElement::new(edit.preview.clone(), inline_preview_style)
+                        .code_block_renderer(CodeBlockRenderer::Default {
+                            copy_button_visibility: CopyButtonVisibility::Hidden,
+                            wrap_button_visibility: markdown::WrapButtonVisibility::Hidden,
+                            border: false,
+                        })
+                        .image_resolver({
+                            let base_directory = self.base_directory.clone();
+                            let workspace_directory = workspace_directory.clone();
+                            let project = project.clone();
+                            let source_project_path = source_project_path.clone();
+                            move |dest_url, cx| {
+                                resolve_preview_image(
+                                    dest_url,
+                                    base_directory.as_deref(),
+                                    workspace_directory.as_deref(),
+                                    project.as_ref(),
+                                    source_project_path.as_ref(),
+                                    PathStyle::local(),
+                                    cx,
+                                )
+                            }
+                        });
+                v_flex()
+                    .debug_selector(|| "markdown-inline-block-live-preview".into())
+                    .w_full()
+                    .mt_2()
+                    .pt_2()
+                    .px_2p5()
+                    .pb_1()
+                    .rounded_sm()
+                    .border_t_1()
+                    .border_color(border_variant)
+                    .bg(live_preview_bg)
+                    .gap_1()
+                    .child(
+                        Label::new("Live Preview")
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .child(preview_markdown)
+            });
+            let card = v_flex()
+                .id("markdown-inline-block-editor")
+                .debug_selector(|| "markdown-inline-block-editor".into())
+                .w_full()
+                .my_2()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(cx.theme().colors().border_focused)
+                .bg(cx.theme().colors().editor_background)
+                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_action(cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                    this.finish_inline_block_edit(true, window, cx);
+                }))
+                .child(header)
+                .child(edit.editor.clone())
+                .children(live_preview_element)
+                .into_any_element();
+            markdown_element = markdown_element.editing_root_block(Some((edit.block_index, card)));
+        }
+
         if let Some(active_editor) = active_editor {
             let editor_for_checkbox = active_editor.clone();
             let view_handle = cx.entity().downgrade();
+            let view_handle_for_edit = view_handle.clone();
             markdown_element = markdown_element
+                .on_edit_root_block(move |block_index, block_range, window, cx| {
+                    view_handle_for_edit
+                        .update(cx, |view, cx| {
+                            view.start_inline_block_edit(block_index, block_range, window, cx);
+                        })
+                        .log_err();
+                })
                 .on_source_click(move |source_index, click_count, window, cx| {
                     if click_count == 1 {
                         Self::change_selection_to_source_index(
@@ -1237,6 +1853,92 @@ impl MarkdownPreviewView {
             });
         }
     }
+}
+
+fn build_heredoc_script_command(interpreter: &str, code: &str) -> String {
+    let mut delimiter = String::from("ZED_MD_EOF");
+    while code.contains(&delimiter) {
+        delimiter.push('_');
+    }
+    format!("{interpreter} - <<'{delimiter}'\n{code}\n{delimiter}")
+}
+
+fn build_code_block_terminal_task(
+    language: &str,
+    code: &str,
+    cwd: Option<PathBuf>,
+) -> Option<task::SpawnInTerminal> {
+    let trimmed = code.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let token = language
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let (shell, command) = match token.as_str() {
+        "sh" | "shell" => (task::Shell::System, trimmed.to_string()),
+        "bash" => (task::Shell::Program("bash".to_string()), trimmed.to_string()),
+        "zsh" => (task::Shell::Program("zsh".to_string()), trimmed.to_string()),
+        "fish" => (task::Shell::Program("fish".to_string()), trimmed.to_string()),
+        "powershell" | "pwsh" => (task::Shell::Program("pwsh".to_string()), trimmed.to_string()),
+        "python" | "py" | "python3" => (
+            task::Shell::System,
+            build_heredoc_script_command("python3", trimmed),
+        ),
+        "js" | "javascript" | "node" => (
+            task::Shell::System,
+            build_heredoc_script_command("node", trimmed),
+        ),
+        "ruby" | "rb" => (
+            task::Shell::System,
+            build_heredoc_script_command("ruby", trimmed),
+        ),
+        _ => return None,
+    };
+
+    let label = format!("Run {token}");
+    let full_label = format!("Markdown: Run {token}");
+    Some(task::SpawnInTerminal {
+        id: task::TaskId(format!("markdown-run-{token}")),
+        full_label,
+        label,
+        command: Some(command),
+        args: Vec::new(),
+        command_label: trimmed.lines().next().unwrap_or(trimmed).to_string(),
+        cwd,
+        env: Default::default(),
+        use_new_terminal: false,
+        allow_concurrent_runs: true,
+        reveal: task::RevealStrategy::Always,
+        reveal_target: task::RevealTarget::Dock,
+        hide: task::HideStrategy::Never,
+        shell,
+        show_summary: true,
+        show_command: true,
+        show_rerun: true,
+        save: task::SaveStrategy::None,
+    })
+}
+
+fn spawn_code_block_in_terminal(
+    language: &str,
+    code: &str,
+    cwd: Option<PathBuf>,
+    workspace: &WeakEntity<Workspace>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let Some(spawn_task) = build_code_block_terminal_task(language, code, cwd) else {
+        return;
+    };
+    workspace
+        .update(cx, |workspace, cx| {
+            workspace.spawn_in_terminal(spawn_task, window, cx).detach();
+        })
+        .log_err();
 }
 
 fn handle_url_click(
@@ -1910,6 +2612,11 @@ impl Render for MarkdownPreviewView {
         let bg_color = theme.colors().editor_background;
         let preview_font_size = ThemeSettings::get_global(cx).markdown_preview_font_size(cx);
         let hovered_url = self.hovered_url.clone();
+        let headings: Vec<ParsedHeading> = self.markdown.read(cx).headings().to_vec();
+        let show_toc = headings.len() >= 2;
+        let active_heading_index = show_toc
+            .then(|| self.active_toc_heading_index(&headings, cx))
+            .flatten();
         div()
             .image_cache(self.image_cache.clone())
             .id("MarkdownPreview")
@@ -1928,6 +2635,7 @@ impl Render for MarkdownPreviewView {
             .on_action(cx.listener(MarkdownPreviewView::scroll_down_by_item))
             .on_action(cx.listener(MarkdownPreviewView::scroll_to_top))
             .on_action(cx.listener(MarkdownPreviewView::scroll_to_bottom))
+            .on_action(cx.listener(MarkdownPreviewView::toggle_outline))
             .on_action(cx.listener(MarkdownPreviewView::close_and_return_to_editor))
             .on_action(cx.listener(MarkdownPreviewView::increase_font_size))
             .on_action(cx.listener(MarkdownPreviewView::decrease_font_size))
@@ -1938,86 +2646,144 @@ impl Render for MarkdownPreviewView {
             .relative()
             .bg(bg_color)
             .child(
-                WithRemSize::new(preview_font_size).size_full().child(
-                    div()
-                        .id("markdown-preview-scroll-container")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll_handle)
-                        .restrict_scroll_to_axis()
-                        .p_4()
-                        .child({
-                            let markdown_element = self.render_markdown_element(&theme, window, cx);
-                            let markdown = self.markdown.clone();
-                            let max_width = MarkdownPreviewSettings::get_global(cx).max_width;
-                            let content = right_click_menu("markdown-preview-context-menu")
-                                .trigger(move |_, _, _| markdown_element)
-                                .maybe_menu(move |window, cx| {
-                                    let focus = window.focused(cx);
-                                    let markdown = markdown.read(cx);
-                                    let context_menu_link = markdown.context_menu_link().cloned();
-                                    let selected_text =
-                                        markdown.context_menu_selected_text().cloned();
-                                    let selected_markdown =
-                                        markdown.context_menu_selected_markdown().cloned();
-                                    if context_menu_link.is_none()
-                                        && selected_text.is_none()
-                                        && selected_markdown.is_none()
-                                    {
-                                        return None;
-                                    }
-                                    Some(ContextMenu::build(window, cx, move |menu, _, _cx| {
-                                        menu.when_some(focus, |menu, focus| menu.context(focus))
-                                            .when_some(selected_text, |menu, text| {
-                                                menu.entry(
-                                                    "Copy",
-                                                    Some(Box::new(markdown::Copy)),
-                                                    move |_, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                text.to_string(),
-                                                            ),
-                                                        );
+                h_flex()
+                    .size_full()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .relative()
+                            .child(
+                                WithRemSize::new(preview_font_size).size_full().child(
+                                    div()
+                                        .id("markdown-preview-scroll-container")
+                                        .size_full()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&self.scroll_handle)
+                                        .restrict_scroll_to_axis()
+                                        .px_8()
+                                        .py_8()
+                                        .child({
+                                            let markdown_element =
+                                                self.render_markdown_element(&theme, window, cx);
+                                            let markdown = self.markdown.clone();
+                                            let max_width =
+                                                MarkdownPreviewSettings::get_global(cx).max_width;
+                                            let content = right_click_menu(
+                                                "markdown-preview-context-menu",
+                                            )
+                                            .trigger(move |_, _, _| markdown_element)
+                                            .maybe_menu(move |window, cx| {
+                                                let focus = window.focused(cx);
+                                                let markdown = markdown.read(cx);
+                                                let context_menu_link =
+                                                    markdown.context_menu_link().cloned();
+                                                let selected_text =
+                                                    markdown.context_menu_selected_text().cloned();
+                                                let selected_markdown = markdown
+                                                    .context_menu_selected_markdown()
+                                                    .cloned();
+                                                if context_menu_link.is_none()
+                                                    && selected_text.is_none()
+                                                    && selected_markdown.is_none()
+                                                {
+                                                    return None;
+                                                }
+                                                Some(ContextMenu::build(
+                                                    window,
+                                                    cx,
+                                                    move |menu, _, _cx| {
+                                                        menu.when_some(focus, |menu, focus| {
+                                                            menu.context(focus)
+                                                        })
+                                                        .when_some(
+                                                            selected_text,
+                                                            |menu, text| {
+                                                                menu.entry(
+                                                                    "Copy",
+                                                                    Some(Box::new(markdown::Copy)),
+                                                                    move |_, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                text.to_string(),
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                        .when_some(
+                                                            selected_markdown,
+                                                            |menu, text| {
+                                                                menu.entry(
+                                                                    "Copy as Markdown",
+                                                                    Some(Box::new(
+                                                                        markdown::CopyAsMarkdown,
+                                                                    )),
+                                                                    move |_, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                text.to_string(),
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
+                                                        .when_some(
+                                                            context_menu_link,
+                                                            |menu, url| {
+                                                                menu.entry(
+                                                                    "Copy Link",
+                                                                    None,
+                                                                    move |_, cx| {
+                                                                        cx.write_to_clipboard(
+                                                                            ClipboardItem::new_string(
+                                                                                url.to_string(),
+                                                                            ),
+                                                                        );
+                                                                    },
+                                                                )
+                                                            },
+                                                        )
                                                     },
-                                                )
-                                            })
-                                            .when_some(selected_markdown, |menu, text| {
-                                                menu.entry(
-                                                    "Copy as Markdown",
-                                                    Some(Box::new(markdown::CopyAsMarkdown)),
-                                                    move |_, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                text.to_string(),
-                                                            ),
-                                                        );
-                                                    },
-                                                )
-                                            })
-                                            .when_some(context_menu_link, |menu, url| {
-                                                menu.entry("Copy Link", None, move |_, cx| {
-                                                    cx.write_to_clipboard(
-                                                        ClipboardItem::new_string(url.to_string()),
-                                                    );
+                                                ))
+                                            });
+                                            div()
+                                                .w_full()
+                                                .when_some(max_width, |this, max_width| {
+                                                    this.max_w(max_width).mx_auto()
                                                 })
-                                            })
-                                    }))
-                                });
-                            div()
-                                .w_full()
-                                .when_some(max_width, |this, max_width| {
-                                    this.max_w(max_width).mx_auto()
-                                })
-                                .child(content)
-                        }),
-                ),
-            )
-            .custom_scrollbars(
-                Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
-                    .show_along(ScrollAxes::Vertical)
-                    .tracked_scroll_handle(&self.scroll_handle),
-                window,
-                cx,
+                                                .child(content)
+                                        }),
+                                ),
+                            )
+                            .custom_scrollbars(
+                                Scrollbars::for_settings::<EditorSettingsScrollbarProxy>()
+                                    .show_along(ScrollAxes::Vertical)
+                                    .tracked_scroll_handle(&self.scroll_handle),
+                                window,
+                                cx,
+                            )
+                            .when(show_toc && !self.outline_pinned, |this| {
+                                this.child(self.render_floating_toc(
+                                    &headings,
+                                    active_heading_index,
+                                    &theme,
+                                    cx,
+                                ))
+                            }),
+                    )
+                    .when(show_toc && self.outline_pinned, |this| {
+                        this.child(self.render_toc_sidebar(
+                            &headings,
+                            active_heading_index,
+                            &theme,
+                            cx,
+                        ))
+                    }),
             )
             .when_some(hovered_url, |this, hovered_url| {
                 this.child(
@@ -4224,6 +4990,9 @@ mod tests {
 
         let button_bounds = bounds_for(visual_cx, button_selector);
         let preview_colors = preview_theme.colors();
+        let preview_code_block_bg = preview_colors
+            .editor_background
+            .blend(preview_colors.text.opacity(0.045));
         let assert_button_background = |cx: &mut VisualTestContext, expected| {
             cx.update(|window, _| {
                 let bounds = button_bounds.scale(window.scale_factor());
@@ -4237,7 +5006,7 @@ mod tests {
                 assert_eq!(
                     backgrounds,
                     [
-                        Background::from(preview_colors.editor_background),
+                        Background::from(preview_code_block_bg),
                         Background::from(expected)
                     ]
                 );
@@ -4276,8 +5045,17 @@ mod tests {
             let scale_factor = window.scale_factor();
             let quads = window.painted_quads();
             let preview_bg = Background::from(preview_colors.editor_background);
-            let header_bg = Background::from(preview_colors.title_bar_background);
-            let striped_bg = Background::from(preview_colors.panel_background);
+            let header_bg = Background::from(
+                preview_colors
+                    .editor_background
+                    .blend(preview_colors.text.opacity(0.055)),
+            );
+            let striped_bg = Background::from(
+                preview_colors
+                    .editor_background
+                    .blend(preview_colors.text.opacity(0.025)),
+            );
+            let metadata_key_bg = Background::from(preview_colors.panel_background);
 
             // One cell per distinct paint path (keeping the missing HTML cell branch).
             for (bounds, expected) in [
@@ -4288,7 +5066,7 @@ mod tests {
                 (html_row1, striped_bg),
                 (html_row1_missing, striped_bg),
                 (html_row2, preview_bg),
-                (metadata_key, striped_bg),
+                (metadata_key, metadata_key_bg),
                 (metadata_value, preview_bg),
             ] {
                 let position = bounds.center().scale(scale_factor);
@@ -4305,7 +5083,11 @@ mod tests {
             }
 
             // Identify each outer table border quad by its exact bounds.
-            for table_bounds in [md_table_bounds, html_table_bounds, metadata_table_bounds] {
+            for (table_bounds, expected_border) in [
+                (md_table_bounds, preview_colors.border_variant),
+                (html_table_bounds, preview_colors.border_variant),
+                (metadata_table_bounds, preview_colors.border),
+            ] {
                 let scaled_table = table_bounds.scale(scale_factor);
                 let mut border_colors = quads
                     .iter()
@@ -4315,19 +5097,19 @@ mod tests {
                     .map(|quad| quad.border_color)
                     .collect::<Vec<_>>();
                 border_colors.dedup();
-                assert_eq!(border_colors, vec![preview_colors.border]);
+                assert_eq!(border_colors, vec![expected_border]);
             }
 
-            // Alert blockquotes use the preview theme's status colors.
-            let alert_border_colors = quads
+            // Alert blockquotes use the preview theme's status colors for their left bar and card tint.
+            let mut alert_border_colors = quads
                 .iter()
                 .filter(|quad| {
                     !quad.border_color.is_transparent()
-                        && quad.bounds.intersect(&quad.content_mask.bounds).size.width
-                            == px(4.).scale(scale_factor)
+                        && quad.border_widths.left == px(4.).scale(scale_factor)
                 })
                 .map(|quad| quad.border_color)
                 .collect::<Vec<_>>();
+            alert_border_colors.dedup();
             assert_eq!(
                 alert_border_colors,
                 vec![
@@ -4338,6 +5120,20 @@ mod tests {
                     preview_status.error,
                 ],
             );
+            let expected_tints = [
+                Background::from(preview_status.info.opacity(0.07)),
+                Background::from(preview_status.success.opacity(0.07)),
+                Background::from(preview_status.info.opacity(0.07)),
+                Background::from(preview_status.warning.opacity(0.07)),
+                Background::from(preview_status.error.opacity(0.07)),
+            ];
+            let mut alert_tint_backgrounds = quads
+                .iter()
+                .filter(|quad| expected_tints.contains(&quad.background))
+                .map(|quad| quad.background)
+                .collect::<Vec<_>>();
+            alert_tint_backgrounds.dedup();
+            assert_eq!(alert_tint_backgrounds, expected_tints);
 
             let scaled_code_block = code_block_bounds.scale(scale_factor);
             let thumb = quads
@@ -4365,7 +5161,7 @@ mod tests {
                     tracks.len()
                 )
             };
-            assert_eq!(track.background, preview_bg);
+            assert_eq!(track.background, Background::from(preview_code_block_bg));
             thumb
                 .bounds
                 .map(|coordinate| px(coordinate.as_f32() / scale_factor))
@@ -5277,5 +6073,336 @@ mod tests {
             }
             _ => panic!("Expected preview image to resolve to a local path"),
         }
+    }
+
+    #[gpui::test]
+    async fn test_markdown_preview_toc_outline_toggle_and_navigation(cx: &mut TestAppContext) {
+        let contents = "# First\n\nBody 1\n\n## Second\n\nBody 2\n\n### Third\n\nBody 3\n";
+        let (multi_workspace, _editor) = open_markdown_file(cx, "toc.md", contents).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        preview.read_with(cx, |preview, cx| {
+            assert_eq!(preview.markdown.read(cx).headings().len(), 3);
+            assert!(!preview.outline_pinned);
+        });
+
+        let mut window_cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        preview.update_in(&mut window_cx, |preview, window, cx| {
+            preview.toggle_outline(&super::ToggleOutline, window, cx);
+            assert!(preview.outline_pinned);
+            let third = preview.markdown.read(cx).headings()[2].clone();
+            preview.scroll_to_toc_heading(third.slug, third.source_range.start, window, cx);
+        });
+        window_cx.run_until_parked();
+
+        preview.read_with(&window_cx, |preview, cx| {
+            let headings = preview.markdown.read(cx).headings();
+            assert_eq!(preview.active_toc_heading_index(headings, cx), Some(2));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_inline_block_edit_updates_underlying_buffer(cx: &mut TestAppContext) {
+        let contents = "# Title\n\nOriginal paragraph\n\nSecond paragraph\n";
+        let (multi_workspace, editor) = open_markdown_file(cx, "inline.md", contents).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let (block_index, block_range) = preview.read_with(cx, |preview, cx| {
+            let offset = contents.find("Original").expect("paragraph offset");
+            preview
+                .markdown
+                .read(cx)
+                .root_block_for_offset(offset)
+                .expect("should find paragraph root block")
+        });
+        assert_eq!(block_index, 1);
+
+        let mut window_cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let inline_editor = preview.update_in(&mut window_cx, |preview, window, cx| {
+            preview.start_inline_block_edit(block_index, block_range, window, cx);
+            preview
+                .inline_edit
+                .as_ref()
+                .expect("inline editor should be active")
+                .editor
+                .clone()
+        });
+        window_cx.run_until_parked();
+
+        inline_editor.update_in(&mut window_cx, |inline_editor, window, cx| {
+            inline_editor.select_all(&Default::default(), window, cx);
+            inline_editor.insert("Updated **paragraph**", window, cx);
+        });
+        window_cx.run_until_parked();
+
+        preview.update_in(&mut window_cx, |preview, window, cx| {
+            preview.finish_inline_block_edit(true, window, cx);
+        });
+        window_cx.run_until_parked();
+
+        let buffer_text = editor.read_with(&window_cx, |editor, cx| editor.text(cx));
+        assert!(
+            buffer_text.contains("Updated **paragraph**"),
+            "underlying buffer should contain inline edit, got: {buffer_text:?}"
+        );
+        assert!(
+            buffer_text.contains("# Title") && buffer_text.contains("Second paragraph"),
+            "neighboring blocks should remain intact, got: {buffer_text:?}"
+        );
+        preview.read_with(&window_cx, |preview, cx| {
+            assert!(preview.inline_edit.is_none());
+            assert!(
+                preview
+                    .markdown
+                    .read(cx)
+                    .source()
+                    .contains("Updated **paragraph**")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_double_click_opens_inline_block_editor_and_click_outside_commits(
+        cx: &mut TestAppContext,
+    ) {
+        let contents = "# Heading One\n\n高斯积分与矩阵公式：\n\nTrailing paragraph\n";
+        let (multi_workspace, _editor) = open_markdown_file(cx, "dblclick.md", contents).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let mut visual_cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        visual_cx.run_until_parked();
+
+        let edit_btn_bounds = visual_cx
+            .debug_bounds("markdown-edit-block-1")
+            .expect("root block 1 edit button should have layout bounds");
+        let block_text_point = gpui::point(edit_btn_bounds.left() - px(80.), edit_btn_bounds.center().y);
+
+        visual_cx.simulate_mouse_move(block_text_point, None, Modifiers::default());
+        visual_cx.simulate_event(gpui::MouseDownEvent {
+            position: block_text_point,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: 2,
+            first_mouse: false,
+        });
+        visual_cx.run_until_parked();
+
+        preview.read_with(&visual_cx, |preview, _| {
+            assert_eq!(
+                preview.inline_edit.as_ref().map(|edit| edit.block_index),
+                Some(1),
+                "double-clicking block 1 should open inline editor without re-entrancy panic"
+            );
+        });
+
+        let heading_btn_bounds = visual_cx
+            .debug_bounds("markdown-edit-block-0")
+            .expect("root block 0 edit button should have layout bounds");
+        let outside_point = gpui::point(
+            heading_btn_bounds.left() - px(80.),
+            heading_btn_bounds.center().y,
+        );
+        visual_cx.simulate_mouse_move(outside_point, None, Modifiers::default());
+        visual_cx.simulate_mouse_down(outside_point, MouseButton::Left, Modifiers::default());
+        visual_cx.simulate_mouse_up(outside_point, MouseButton::Left, Modifiers::default());
+        visual_cx.run_until_parked();
+
+        preview.read_with(&visual_cx, |preview, _| {
+            assert!(
+                preview.inline_edit.is_none(),
+                "clicking outside the inline editor should blur and finish editing cleanly"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_inline_block_edit_live_preview_updates_while_typing(cx: &mut TestAppContext) {
+        let contents = "# Heading\n\nInitial $E=mc^2$ paragraph\n\nFooter\n";
+        let (multi_workspace, _editor) = open_markdown_file(cx, "live_preview.md", contents).await;
+        let preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let (block_index, block_range) = preview.read_with(cx, |preview, cx| {
+            let offset = contents.find("Initial").expect("paragraph offset");
+            preview
+                .markdown
+                .read(cx)
+                .root_block_for_offset(offset)
+                .expect("should find root block")
+        });
+
+        let mut visual_cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        let inline_editor = preview.update_in(&mut visual_cx, |preview, window, cx| {
+            preview.start_inline_block_edit(block_index, block_range, window, cx);
+            preview
+                .inline_edit
+                .as_ref()
+                .expect("inline edit should be active")
+                .editor
+                .clone()
+        });
+        visual_cx.run_until_parked();
+
+        assert!(
+            visual_cx
+                .debug_bounds("markdown-inline-block-live-preview")
+                .is_some(),
+            "live preview panel should render beneath the inline editor"
+        );
+
+        inline_editor.update_in(&mut visual_cx, |editor, window, cx| {
+            editor.select_all(&Default::default(), window, cx);
+            editor.insert("Updated ==live== preview $a^2 + b^2 = c^2$", window, cx);
+        });
+        visual_cx.run_until_parked();
+
+        preview.read_with(&visual_cx, |preview, cx| {
+            let edit = preview
+                .inline_edit
+                .as_ref()
+                .expect("inline edit should still be open");
+            assert_eq!(
+                edit.preview.read(cx).source().as_ref(),
+                "Updated ==live== preview $a^2 + b^2 = c^2$"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_wide_html_and_markdown_tables_scroll_horizontally(cx: &mut TestAppContext) {
+        let wide_markdown_table = "| Column One Long Header | Column Two Long Header | Column Three Long Header | Column Four Long Header | Column Five Long Header | Column Six Long Header |\n| --- | --- | --- | --- | --- | --- |\n| Value-Alpha-1234567890 | Value-Beta-1234567890 | Value-Gamma-1234567890 | Value-Delta-1234567890 | Value-Epsilon-1234567890 | Value-Zeta-1234567890 |\n\n<table><thead><tr><th>HTML-Col-1-Wide-Header</th><th>HTML-Col-2-Wide-Header</th><th>HTML-Col-3-Wide-Header</th><th>HTML-Col-4-Wide-Header</th><th>HTML-Col-5-Wide-Header</th><th>HTML-Col-6-Wide-Header</th></tr></thead><tbody><tr><td>Cell-One-Long-Payload-12345</td><td>Cell-Two-Long-Payload-12345</td><td>Cell-Three-Long-Payload-12345</td><td>Cell-Four-Long-Payload-12345</td><td>Cell-Five-Long-Payload-12345</td><td>Cell-Six-Long-Payload-12345</td></tr></tbody></table>\n";
+        let (multi_workspace, _editor) =
+            open_markdown_file(cx, "wide_tables.md", wide_markdown_table).await;
+        let _preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let mut visual_cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        visual_cx.run_until_parked();
+
+        for selector in ["markdown_table", "html_table"] {
+            let table_bounds = visual_cx
+                .debug_bounds(selector)
+                .unwrap_or_else(|| panic!("expected {selector} bounds"));
+            let center = table_bounds.center();
+            visual_cx.simulate_mouse_move(center, None, Modifiers::default());
+            visual_cx.simulate_event(gpui::ScrollEvent {
+                position: center,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(-120.), px(0.))),
+                modifiers: Modifiers::default(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            visual_cx.run_until_parked();
+
+            let viewport_width = visual_cx.update(|window, _| window.viewport_size().width);
+            assert!(
+                table_bounds.size.width <= viewport_width,
+                "{selector} width {:?} should remain constrained to viewport {:?}",
+                table_bounds.size.width,
+                viewport_width
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_runnable_code_block_button_spawns_terminal_task(cx: &mut TestAppContext) {
+        assert!(markdown::is_runnable_code_block_language("bash"));
+        assert!(markdown::is_runnable_code_block_language("zsh"));
+        assert!(markdown::is_runnable_code_block_language("sh"));
+        assert!(markdown::is_runnable_code_block_language("python"));
+        assert!(markdown::is_runnable_code_block_language("javascript"));
+        assert!(!markdown::is_runnable_code_block_language("console"));
+        assert!(!markdown::is_runnable_code_block_language("rust"));
+        assert!(!markdown::is_runnable_code_block_language("json"));
+
+        let py_task = super::build_code_block_terminal_task("python", "print('hi')", None)
+            .expect("python code block should build a terminal task");
+        assert!(
+            py_task
+                .command
+                .as_deref()
+                .is_some_and(|cmd| cmd.contains("python3 - <<'") && cmd.contains("print('hi')"))
+        );
+
+        struct RecordingTerminalProvider {
+            spawned: Arc<std::sync::Mutex<Vec<task::SpawnInTerminal>>>,
+        }
+
+        impl workspace::TerminalProvider for RecordingTerminalProvider {
+            fn spawn(
+                &self,
+                task: task::SpawnInTerminal,
+                _window: &mut gpui::Window,
+                _cx: &mut App,
+            ) -> gpui::Task<Option<anyhow::Result<std::process::ExitStatus>>> {
+                self.spawned.lock().unwrap().push(task);
+                gpui::Task::ready(None)
+            }
+        }
+
+        let contents = "```bash\necho hello-from-markdown\n```\n\n```console\n$ echo not-runnable\n```\n\n```rust\nfn main() {}\n```\n";
+        let (multi_workspace, _editor) = open_markdown_file(cx, "runnable.md", contents).await;
+
+        let spawned = Arc::new(std::sync::Mutex::new(Vec::new()));
+        multi_workspace
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace
+                    .workspace()
+                    .update(cx, |workspace, _cx| {
+                        workspace.set_terminal_provider(RecordingTerminalProvider {
+                            spawned: spawned.clone(),
+                        });
+                    });
+                let _ = window;
+            })
+            .unwrap();
+
+        let _preview = open_preview_for_active_editor(cx, &multi_workspace);
+        cx.run_until_parked();
+
+        let mut visual_cx = VisualTestContext::from_window(multi_workspace.into(), cx);
+        visual_cx.run_until_parked();
+
+        let bash_end = contents.find("\n\n```console").expect("bash fence end");
+        let console_end = contents.find("\n\n```rust").expect("console fence end");
+        let rust_end = contents.len();
+
+        let run_selector: &'static str = format!("markdown_run_code_block_{bash_end}").leak();
+        let console_selector: &'static str =
+            format!("markdown_run_code_block_{console_end}").leak();
+        let rust_selector: &'static str = format!("markdown_run_code_block_{rust_end}").leak();
+
+        assert!(
+            visual_cx.debug_bounds(console_selector).is_none(),
+            "console blocks must not render a Run button"
+        );
+        assert!(
+            visual_cx.debug_bounds(rust_selector).is_none(),
+            "rust blocks must not render a Run button"
+        );
+
+        // Hover over the bash block so hover-only buttons lay out and click the Run button.
+        let bash_block_bounds = visual_cx
+            .debug_bounds("markdown_code_block_0")
+            .expect("bash code block should render");
+        visual_cx.simulate_mouse_move(bash_block_bounds.center(), None, Modifiers::default());
+        visual_cx.run_until_parked();
+
+        let run_button_bounds = visual_cx
+            .debug_bounds(run_selector)
+            .expect("bash code block should render a Run button");
+        visual_cx.simulate_click(run_button_bounds.center(), Modifiers::default());
+        visual_cx.run_until_parked();
+
+        let recorded = spawned.lock().unwrap();
+        assert_eq!(recorded.len(), 1, "clicking Run should spawn one terminal task");
+        assert_eq!(recorded[0].label, "Run bash");
+        assert_eq!(
+            recorded[0].command.as_deref(),
+            Some("echo hello-from-markdown")
+        );
     }
 }

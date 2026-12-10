@@ -325,6 +325,11 @@ pub fn deploy_context_menu(
                     !has_git_repo,
                     "View File History",
                     Box::new(git::FileHistory),
+                )
+                .action_disabled_when(
+                    !has_reveal_target,
+                    "Open File Timeline",
+                    Box::new(git::OpenFileTimeline),
                 );
             match focus {
                 Some(focus) => builder.context(focus),

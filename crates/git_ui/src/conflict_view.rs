@@ -403,6 +403,14 @@ fn render_conflict_buttons(
                     }
                 }),
         )
+        .child(Divider::vertical())
+        .child(
+            Button::new("open-merge-view", "3-Way Merge")
+                .label_size(LabelSize::Small)
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(crate::merge_view::OpenMergeView), cx);
+                }),
+        )
         .when(is_ai_enabled, |this| {
             this.child(Divider::vertical()).child(
                 Button::new("resolve-with-agent", "Resolve with Agent")

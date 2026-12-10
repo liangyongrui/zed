@@ -609,6 +609,7 @@ fn is_block_element_name(name: &str) -> bool {
             | "script"
             | "section"
             | "source"
+            | "summary"
             | "table"
             | "td"
             | "th"

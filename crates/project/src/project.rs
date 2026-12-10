@@ -3501,6 +3501,50 @@ impl Project {
         })
     }
 
+    pub fn stage_lines(
+        &mut self,
+        buffer: Entity<Buffer>,
+        unstaged_diff: Entity<BufferDiff>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.is_disconnected(cx) {
+            return Err(anyhow!(ErrorCode::Disconnected));
+        }
+        self.git_store.update(cx, |git_store, cx| {
+            git_store.stage_lines(buffer, unstaged_diff, row_range, cx)
+        })
+    }
+
+    pub fn unstage_staged_lines(
+        &mut self,
+        staged_diff: Entity<BufferDiff>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.is_disconnected(cx) {
+            return Err(anyhow!(ErrorCode::Disconnected));
+        }
+        self.git_store.update(cx, |git_store, cx| {
+            git_store.unstage_staged_lines(staged_diff, row_range, cx)
+        })
+    }
+
+    pub fn unstage_uncommitted_lines(
+        &mut self,
+        buffer: Entity<Buffer>,
+        uncommitted_diff: Entity<BufferDiff>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.is_disconnected(cx) {
+            return Err(anyhow!(ErrorCode::Disconnected));
+        }
+        self.git_store.update(cx, |git_store, cx| {
+            git_store.unstage_uncommitted_lines(buffer, uncommitted_diff, row_range, cx)
+        })
+    }
+
     pub fn open_buffer_by_id(
         &mut self,
         id: BufferId,

@@ -14,6 +14,7 @@ use editor::{
 };
 use file_icons::FileIcons;
 use fs::TrashId;
+use futures::StreamExt as _;
 use git::status::GitSummary;
 use git_ui_core::file_diff_view::FileDiffView;
 use gpui::{
@@ -395,6 +396,10 @@ actions!(
         NewDirectory,
         /// Creates a new file.
         NewFile,
+        /// Refreshes all worktrees in the project panel.
+        Refresh,
+        /// Reveals and selects the currently active file in the project tree.
+        RevealActiveFile,
         /// Copies the selected file or directory.
         Copy,
         /// Duplicates the selected file or directory.
@@ -565,6 +570,23 @@ pub fn init(cx: &mut App) {
             }
         });
 
+        workspace.register_action(|workspace, action: &Refresh, window, cx| {
+            if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.refresh_worktrees(action, window, cx);
+                });
+            }
+        });
+
+        workspace.register_action(|workspace, action: &RevealActiveFile, window, cx| {
+            workspace.open_panel::<ProjectPanel>(window, cx);
+            if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
+                panel.update(cx, |panel, cx| {
+                    panel.reveal_active_file(action, window, cx);
+                });
+            }
+        });
+
         workspace.register_action(|workspace, action: &Rename, window, cx| {
             workspace.open_panel::<ProjectPanel>(window, cx);
             if let Some(panel) = workspace.panel::<ProjectPanel>(cx) {
@@ -609,6 +631,7 @@ pub fn init(cx: &mut App) {
                 return div;
             }
             let workspace = workspace.weak_handle();
+            let workspace_for_timeline = workspace.clone();
             div.capture_action(move |_: &git::FileHistory, window, cx| {
                 workspace
                     .update(cx, |workspace, cx| {
@@ -620,6 +643,21 @@ pub fn init(cx: &mut App) {
                             return;
                         };
                         git_ui_core::open_file_history(workspace, &project_path, window, cx);
+                    })
+                    .log_err();
+                cx.stop_propagation();
+            })
+            .capture_action(move |_: &git::OpenFileTimeline, window, cx| {
+                workspace_for_timeline
+                    .update(cx, |workspace, cx| {
+                        let Some(panel) = workspace.panel::<ProjectPanel>(cx) else {
+                            return;
+                        };
+                        let Some(project_path) = panel.read(cx).selected_entry_project_path(cx)
+                        else {
+                            return;
+                        };
+                        git_ui_core::open_file_timeline(workspace, &project_path, window, cx);
                     })
                     .log_err();
                 cx.stop_propagation();
@@ -751,6 +789,7 @@ impl ProjectPanel {
                             this.reveal_entry(project.clone(), *entry_id, true, window, cx)
                                 .ok();
                         }
+                        cx.notify();
                     }
                     project::Event::ActiveEntryChanged(None) => {
                         let is_active_item_file_diff_view = this
@@ -764,6 +803,7 @@ impl ProjectPanel {
                         if !is_active_item_file_diff_view {
                             this.marked_entries.clear();
                         }
+                        cx.notify();
                     }
                     project::Event::RevealInProjectPanel(entry_id) => {
                         if let Some(()) = this
@@ -1288,6 +1328,9 @@ impl ProjectPanel {
                                             git::CopyFilePermalink.boxed_clone(),
                                         )
                                     })
+                            })
+                            .when(!is_dir, |menu| {
+                                menu.action("Open File Timeline", Box::new(git::OpenFileTimeline))
                             })
                             .when(!should_hide_rename, |menu| {
                                 menu.separator().action("Rename", Box::new(Rename))
@@ -2462,6 +2505,203 @@ impl ProjectPanel {
 
     fn new_directory(&mut self, _: &NewDirectory, window: &mut Window, cx: &mut Context<Self>) {
         self.add_entry(true, window, cx)
+    }
+
+    fn refresh_worktrees(&mut self, _: &Refresh, window: &mut Window, cx: &mut Context<Self>) {
+        let mut barriers = Vec::new();
+        let worktrees: Vec<_> = self.project.read(cx).visible_worktrees(cx).collect();
+        for worktree in worktrees {
+            if let Some(local) = worktree.read(cx).as_local() {
+                barriers.push(local.refresh_entries_for_paths(vec![RelPath::empty().into()]));
+            }
+        }
+        self.update_visible_entries(None, false, false, window, cx);
+        if !barriers.is_empty() {
+            cx.spawn_in(window, async move |this, cx| {
+                for mut barrier in barriers {
+                    barrier.next().await;
+                }
+                this.update_in(cx, |this, window, cx| {
+                    this.update_visible_entries(None, false, false, window, cx);
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn active_file_entry_id(&self, cx: &App) -> Option<ProjectEntryId> {
+        let workspace = self.workspace.upgrade()?;
+        let active_item = workspace.read(cx).active_item(cx)?;
+        let project_path = active_item.project_path(cx)?;
+        self.project
+            .read(cx)
+            .entry_for_path(&project_path, cx)
+            .map(|entry| entry.id)
+    }
+
+    fn reveal_active_file(
+        &mut self,
+        _: &RevealActiveFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry_id) = self.active_file_entry_id(cx) else {
+            return;
+        };
+        let project = self.project.clone();
+        self.reveal_entry(project, entry_id, false, window, cx)
+            .log_err();
+    }
+
+    fn render_header_toolbar(
+        &self,
+        is_read_only: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let hide_root = ProjectPanelSettings::get_global(cx).hide_root;
+        let (title_text, title_size): (SharedString, LabelSize) = if hide_root {
+            let worktrees: Vec<_> = self.project.read(cx).visible_worktrees(cx).collect();
+            if worktrees.len() == 1 {
+                (
+                    worktrees[0].read(cx).root_name_str().to_string().into(),
+                    LabelSize::Small,
+                )
+            } else {
+                (SharedString::from("EXPLORER"), LabelSize::XSmall)
+            }
+        } else {
+            (SharedString::from("EXPLORER"), LabelSize::XSmall)
+        };
+        let can_reveal_active = self.active_file_entry_id(cx).is_some();
+        let border_color = cx.theme().colors().border;
+
+        h_flex()
+            .debug_selector(|| "project-panel-header-toolbar".into())
+            .w_full()
+            .h(ui::Tab::container_height(cx))
+            .flex_none()
+            .px_2()
+            .gap_1()
+            .items_center()
+            .justify_between()
+            .border_b_1()
+            .border_color(border_color)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .child(
+                        Label::new(title_text)
+                            .size(title_size)
+                            .weight(gpui::FontWeight::SEMIBOLD)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .debug_selector(|| "project-panel-btn-new-file".into())
+                            .child(
+                                IconButton::new("project-panel-new-file", IconName::FileAdd)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .disabled(is_read_only)
+                                    .tooltip(|_window, cx| {
+                                        Tooltip::for_action("New File", &NewFile, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.new_file(&NewFile, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "project-panel-btn-new-folder".into())
+                            .child(
+                                IconButton::new("project-panel-new-folder", IconName::FolderAdd)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .disabled(is_read_only)
+                                    .tooltip(|_window, cx| {
+                                        Tooltip::for_action("New Folder", &NewDirectory, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.new_directory(&NewDirectory, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "project-panel-btn-refresh".into())
+                            .child(
+                                IconButton::new("project-panel-refresh", IconName::RotateCw)
+                                    .icon_size(IconSize::Small)
+                                    .icon_color(Color::Muted)
+                                    .tooltip(|_window, cx| {
+                                        Tooltip::for_action("Refresh Explorer", &Refresh, cx)
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.refresh_worktrees(&Refresh, window, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "project-panel-btn-collapse-all".into())
+                            .child(
+                                IconButton::new(
+                                    "project-panel-collapse-all",
+                                    IconName::ListCollapse,
+                                )
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .tooltip(|_window, cx| {
+                                    Tooltip::for_action("Collapse All", &CollapseAllEntries, cx)
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.collapse_all_entries(&CollapseAllEntries, window, cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(|| "project-panel-btn-reveal-active".into())
+                            .child(
+                                IconButton::new(
+                                    "project-panel-reveal-active",
+                                    IconName::Crosshair,
+                                )
+                                .icon_size(IconSize::Small)
+                                .icon_color(Color::Muted)
+                                .disabled(!can_reveal_active)
+                                .tooltip(|_window, cx| {
+                                    Tooltip::for_action(
+                                        "Reveal Active File",
+                                        &RevealActiveFile,
+                                        cx,
+                                    )
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.reveal_active_file(&RevealActiveFile, window, cx);
+                                })),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn add_entry(&mut self, is_dir: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -7682,27 +7922,12 @@ impl Render for ProjectPanel {
                     }
                 }));
             }
-            h_flex()
+            let is_read_only = project.is_read_only(cx);
+            let header_toolbar = self.render_header_toolbar(is_read_only, cx);
+            v_flex()
                 .id("project-panel")
                 .group("project-panel")
-                .when(panel_settings.drag_and_drop, |this| {
-                    this.on_drag_move(cx.listener(handle_drag_move::<ExternalPaths>))
-                        .on_drag_move(cx.listener(handle_drag_move::<DraggedSelection>))
-                        .on_mouse_exit(cx.listener(|this, _: &MouseExitEvent, window, cx| {
-                            cx.stop_active_drag(window);
-                            this.clear_drag_state(cx);
-                        }))
-                        .on_file_drop_exit(cx.listener(|this, _: &FileDropEvent, _window, cx| {
-                            this.clear_drag_state(cx);
-                        }))
-                })
                 .size_full()
-                .relative()
-                .on_modifiers_changed(cx.listener(
-                    |this, event: &ModifiersChangedEvent, window, cx| {
-                        this.refresh_drag_cursor_style(&event.modifiers, window, cx);
-                    },
-                ))
                 .key_context(self.dispatch_context(window, cx))
                 .on_action(cx.listener(Self::scroll_up))
                 .on_action(cx.listener(Self::scroll_down))
@@ -7726,6 +7951,8 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::expand_all_entries))
                 .on_action(cx.listener(Self::collapse_selected_entry_and_children))
                 .on_action(cx.listener(Self::expand_selected_entry_and_children))
+                .on_action(cx.listener(Self::refresh_worktrees))
+                .on_action(cx.listener(Self::reveal_active_file))
                 .on_action(cx.listener(Self::open))
                 .when(self.quick_look_entry(window, cx).is_some(), |el| {
                     el.on_action(cx.listener(Self::quick_look))
@@ -7747,7 +7974,7 @@ impl Render for ProjectPanel {
                 .on_action(cx.listener(Self::remove_from_project))
                 .on_action(cx.listener(Self::compare_marked_files))
                 .on_action(cx.listener(Self::open_context_menu))
-                .when(!project.is_read_only(cx), |el| {
+                .when(!is_read_only, |el| {
                     el.on_action(cx.listener(Self::new_file))
                         .on_action(cx.listener(Self::new_directory))
                         .on_action(cx.listener(Self::rename))
@@ -7778,7 +8005,32 @@ impl Render for ProjectPanel {
                         .on_action(cx.listener(Self::download_from_remote))
                 })
                 .track_focus(&self.focus_handle(cx))
+                .child(header_toolbar)
                 .child(
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .relative()
+                        .when(panel_settings.drag_and_drop, |this| {
+                            this.on_drag_move(cx.listener(handle_drag_move::<ExternalPaths>))
+                                .on_drag_move(cx.listener(handle_drag_move::<DraggedSelection>))
+                                .on_mouse_exit(cx.listener(|this, _: &MouseExitEvent, window, cx| {
+                                    cx.stop_active_drag(window);
+                                    this.clear_drag_state(cx);
+                                }))
+                                .on_file_drop_exit(cx.listener(
+                                    |this, _: &FileDropEvent, _window, cx| {
+                                        this.clear_drag_state(cx);
+                                    },
+                                ))
+                        })
+                        .on_modifiers_changed(cx.listener(
+                            |this, event: &ModifiersChangedEvent, window, cx| {
+                                this.refresh_drag_cursor_style(&event.modifiers, window, cx);
+                            },
+                        ))
+                        .child(
                     v_flex()
                         .child(
                             uniform_list("entries", item_count, {
@@ -8185,6 +8437,7 @@ impl Render for ProjectPanel {
                     },
                     window,
                     cx,
+                ),
                 )
                 .children(self.context_menu.as_ref().map(|context_menu| {
                     deferred(

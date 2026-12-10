@@ -40,10 +40,11 @@ use git::{
     parse_git_remote_url,
     repository::{
         Branch, BranchesScanResult, CommitData, CommitDetails, CommitFileStatus, CommitOptions,
-        CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions, FileHistoryChangedFileSets,
-        GitAccess, GitCommitTemplate, GitRepository, InitialGraphCommitData, LogOrder, LogSource,
-        PushOptions, Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs,
-        UpstreamTrackingStatus, Worktree as GitWorktree, delete_branch_flag, is_binary_content,
+        ConflictStages, CreateWorktreeTarget, DiffStatType, DiffType, FetchOptions,
+        FileHistoryChangedFileSets, GitAccess, GitCommitTemplate, GitOperationKind, GitRepository,
+        InitialGraphCommitData, LogOrder, LogSource, PushOptions, RebasePlanEntry, RebaseStep,
+        Remote, RemoteCommandOutput, RepoPath, ResetMode, SearchCommitArgs, UpstreamTrackingStatus,
+        Worktree as GitWorktree, delete_branch_flag, is_binary_content,
     },
     stash::{GitStash, StashEntry},
     status::{
@@ -540,6 +541,56 @@ impl DiffOperations for GitDiffOperations {
             DiffKind::Uncommitted => {
                 let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
                 project.unstage_uncommitted_hunks(buffer, diff, buffer_ranges, cx)
+            }
+            _ => Ok(()),
+        });
+        result.and_then(|result| result).log_err();
+    }
+
+    fn supports_line_staging(&self) -> bool {
+        matches!(
+            self.kind,
+            DiffKind::Unstaged | DiffKind::Staged | DiffKind::Uncommitted
+        )
+    }
+
+    fn stage_lines(
+        &self,
+        diff: Entity<BufferDiff>,
+        buffer: Option<Entity<Buffer>>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut App,
+    ) {
+        let result = self.project.update(cx, |project, cx| match self.kind {
+            DiffKind::Unstaged => {
+                let buffer = buffer.context("unstaged diff has no worktree buffer")?;
+                project.stage_lines(buffer, diff, row_range, cx)
+            }
+            DiffKind::Uncommitted => {
+                let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                let secondary_diff = diff
+                    .read(cx)
+                    .secondary_diff()
+                    .context("diff has no unstaged secondary")?;
+                project.stage_lines(buffer, secondary_diff, row_range, cx)
+            }
+            _ => Ok(()),
+        });
+        result.and_then(|result| result).log_err();
+    }
+
+    fn unstage_lines(
+        &self,
+        diff: Entity<BufferDiff>,
+        buffer: Option<Entity<Buffer>>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut App,
+    ) {
+        let result = self.project.update(cx, |project, cx| match self.kind {
+            DiffKind::Staged => project.unstage_staged_lines(diff, row_range, cx),
+            DiffKind::Uncommitted => {
+                let buffer = buffer.context("uncommitted diff has no worktree buffer")?;
+                project.unstage_uncommitted_lines(buffer, diff, row_range, cx)
             }
             _ => Ok(()),
         });
@@ -1827,6 +1878,178 @@ impl GitStore {
         });
         staged_diff.update(cx, |diff, cx| {
             diff.set_pending_hunks(&pending, &index_snapshot, cx);
+        });
+
+        self.write_optimistic_index(buffer_id, cx);
+        Ok(())
+    }
+
+    pub fn stage_lines(
+        &mut self,
+        buffer: Entity<Buffer>,
+        unstaged_diff: Entity<BufferDiff>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let buffer_snapshot = buffer.read(cx).snapshot();
+        let buffer_id = buffer_snapshot.remote_id();
+        let file_exists = buffer_snapshot
+            .file()
+            .is_some_and(|file| file.disk_state().exists());
+        if !file_exists {
+            let full_range = Anchor::min_max_range_for_buffer(buffer_id);
+            return self.stage_hunks(buffer, unstaged_diff, vec![full_range], cx);
+        }
+
+        let start_row = (*row_range.start()).min(buffer_snapshot.max_point().row);
+        let end_row = (*row_range.end()).min(buffer_snapshot.max_point().row);
+        if start_row > end_row {
+            return Ok(());
+        }
+        let anchor_range = buffer_snapshot.anchor_before(text::Point::new(start_row, 0))
+            ..buffer_snapshot
+                .anchor_after(text::Point::new(end_row, buffer_snapshot.line_len(end_row)));
+
+        let unstaged_snapshot = unstaged_diff.read(cx).snapshot(cx);
+        let mut index_edits = Vec::new();
+        let mut footprints = Vec::new();
+        for hunk in unstaged_snapshot.raw_hunks_intersecting_range(anchor_range, &buffer_snapshot) {
+            if let Some((index_range, replacement)) = unstaged_snapshot
+                .compute_unstaged_line_index_edit(&hunk, start_row..=end_row, &buffer_snapshot)
+            {
+                footprints.push(index_range.clone());
+                index_edits.push((index_range, replacement));
+            }
+        }
+        drop(unstaged_snapshot);
+
+        if index_edits.is_empty() {
+            return Ok(());
+        }
+
+        let diff_state = self
+            .diffs
+            .get(&buffer_id)
+            .cloned()
+            .context("failed to find git state for buffer")?;
+        diff_state.update(cx, |diff_state, _| {
+            diff_state.remove_overlapping_pending_index_edits(&footprints);
+            diff_state.insert_pending_index_edits(Some(index_edits));
+        });
+
+        self.write_optimistic_index(buffer_id, cx);
+        Ok(())
+    }
+
+    pub fn unstage_staged_lines(
+        &mut self,
+        staged_diff: Entity<BufferDiff>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let index_buffer_id = staged_diff.read(cx).buffer_id;
+        let buffer_id = *self
+            .buffer_ids_by_index_text_buffer_id
+            .get(&index_buffer_id)
+            .context("failed to find git state for index text buffer")?;
+        let diff_state = self
+            .diffs
+            .get(&buffer_id)
+            .cloned()
+            .context("failed to find git state for buffer")?;
+        let index_buffer = diff_state
+            .read(cx)
+            .index_text_buffer()
+            .context("index text is not loaded")?;
+        let index_snapshot = index_buffer.read(cx).text_snapshot();
+
+        let start_row = (*row_range.start()).min(index_snapshot.max_point().row);
+        let end_row = (*row_range.end()).min(index_snapshot.max_point().row);
+        if start_row > end_row {
+            return Ok(());
+        }
+        let anchor_range = index_snapshot.anchor_before(text::Point::new(start_row, 0))
+            ..index_snapshot
+                .anchor_after(text::Point::new(end_row, index_snapshot.line_len(end_row)));
+
+        let staged_snapshot = staged_diff.read(cx).snapshot(cx);
+        let mut index_edits = Vec::new();
+        let mut footprints = Vec::new();
+        for hunk in staged_snapshot.hunks_intersecting_range(anchor_range, &index_snapshot) {
+            if let Some((index_range, replacement)) = staged_snapshot
+                .compute_staged_line_index_edit(&hunk, start_row..=end_row, &index_snapshot)
+            {
+                footprints.push(index_range.clone());
+                index_edits.push((index_range, replacement));
+            }
+        }
+        drop(staged_snapshot);
+
+        if index_edits.is_empty() {
+            return Ok(());
+        }
+
+        diff_state.update(cx, |diff_state, _| {
+            diff_state.remove_overlapping_pending_index_edits(&footprints);
+            diff_state.insert_pending_index_edits(Some(index_edits));
+        });
+
+        self.write_optimistic_index(buffer_id, cx);
+        Ok(())
+    }
+
+    pub fn unstage_uncommitted_lines(
+        &mut self,
+        buffer: Entity<Buffer>,
+        uncommitted_diff: Entity<BufferDiff>,
+        row_range: std::ops::RangeInclusive<u32>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let buffer_snapshot = buffer.read(cx).snapshot();
+        let buffer_id = buffer_snapshot.remote_id();
+        let start_row = (*row_range.start()).min(buffer_snapshot.max_point().row);
+        let end_row = (*row_range.end()).min(buffer_snapshot.max_point().row);
+        if start_row > end_row {
+            return Ok(());
+        }
+        let anchor_range = buffer_snapshot.anchor_before(text::Point::new(start_row, 0))
+            ..buffer_snapshot
+                .anchor_after(text::Point::new(end_row, buffer_snapshot.line_len(end_row)));
+
+        let uncommitted_snapshot = uncommitted_diff.read(cx).snapshot(cx);
+        let unstaged_snapshot = uncommitted_snapshot
+            .secondary_diff()
+            .context("diff has no unstaged secondary")?;
+
+        let mut index_edits = Vec::new();
+        let mut footprints = Vec::new();
+        for hunk in uncommitted_snapshot.hunks_intersecting_range(anchor_range, &buffer_snapshot) {
+            if let Some((index_range, replacement)) = uncommitted_snapshot
+                .compute_uncommitted_line_index_edit(
+                    unstaged_snapshot,
+                    &hunk,
+                    start_row..=end_row,
+                    &buffer_snapshot,
+                )
+            {
+                footprints.push(index_range.clone());
+                index_edits.push((index_range, replacement));
+            }
+        }
+        drop(uncommitted_snapshot);
+
+        if index_edits.is_empty() {
+            return Ok(());
+        }
+
+        let diff_state = self
+            .diffs
+            .get(&buffer_id)
+            .cloned()
+            .context("failed to find git state for buffer")?;
+        diff_state.update(cx, |diff_state, _| {
+            diff_state.remove_overlapping_pending_index_edits(&footprints);
+            diff_state.insert_pending_index_edits(Some(index_edits));
         });
 
         self.write_optimistic_index(buffer_id, cx);
@@ -4326,6 +4549,8 @@ impl GitStore {
         let search_args = SearchCommitArgs {
             query: SharedString::from(envelope.payload.query),
             case_sensitive: envelope.payload.case_sensitive,
+            author: None,
+            after: None,
         };
 
         let (request_tx, request_rx) = async_channel::unbounded();
@@ -7353,15 +7578,19 @@ impl Repository {
                     ..
                 }) => backend.reset(commit, reset_mode, environment).await,
                 RepositoryState::Remote(RemoteRepositoryState { project_id, client }) => {
+                    let proto_mode = match reset_mode {
+                        ResetMode::Soft => git_reset::ResetMode::Soft.into(),
+                        ResetMode::Mixed => git_reset::ResetMode::Mixed.into(),
+                        ResetMode::Hard => {
+                            anyhow::bail!("Hard reset is not supported on remote repositories");
+                        }
+                    };
                     client
                         .request(proto::GitReset {
                             project_id: project_id.0,
                             repository_id: id.to_proto(),
                             commit,
-                            mode: match reset_mode {
-                                ResetMode::Soft => git_reset::ResetMode::Soft.into(),
-                                ResetMode::Mixed => git_reset::ResetMode::Mixed.into(),
-                            },
+                            mode: proto_mode,
                         })
                         .await?;
 
@@ -7387,6 +7616,229 @@ impl Repository {
         receiver
     }
 
+    pub fn cherry_pick(
+        &mut self,
+        commit: Oid,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job("cherry-pick", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.cherry_pick(commit, environment).await,
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Cherry-pick is not supported on remote repositories")
+                }
+            }
+        });
+
+        let scan_updates_tx =
+            self.git_store()
+                .and_then(|git_store| match &git_store.read(cx).state {
+                    GitStoreState::Local { downstream, .. } => Some(
+                        downstream
+                            .as_ref()
+                            .map(|downstream| downstream.updates_tx.clone()),
+                    ),
+                    _ => None,
+                });
+        if let Some(updates_tx) = scan_updates_tx {
+            self.schedule_scan(updates_tx, cx);
+        }
+
+        receiver
+    }
+
+    pub fn revert(
+        &mut self,
+        commit: Oid,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job("revert", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.revert(commit, environment).await,
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Revert is not supported on remote repositories")
+                }
+            }
+        });
+
+        let scan_updates_tx =
+            self.git_store()
+                .and_then(|git_store| match &git_store.read(cx).state {
+                    GitStoreState::Local { downstream, .. } => Some(
+                        downstream
+                            .as_ref()
+                            .map(|downstream| downstream.updates_tx.clone()),
+                    ),
+                    _ => None,
+                });
+        if let Some(updates_tx) = scan_updates_tx {
+            self.schedule_scan(updates_tx, cx);
+        }
+
+        receiver
+    }
+
+    pub fn load_conflict_stages(
+        &mut self,
+        path: RepoPath,
+    ) -> oneshot::Receiver<Result<ConflictStages>> {
+        self.send_job("load_conflict_stages", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.load_conflict_stages(path).await
+                }
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Loading conflict stages is not supported on remote repositories")
+                }
+            }
+        })
+    }
+
+    pub fn active_operation(&mut self) -> oneshot::Receiver<Result<Option<GitOperationKind>>> {
+        self.send_job("active_operation", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.active_operation().await
+                }
+                RepositoryState::Remote(_) => Ok(None),
+            }
+        })
+    }
+
+    pub fn load_rebase_plan(
+        &mut self,
+        onto: String,
+    ) -> oneshot::Receiver<Result<Vec<RebasePlanEntry>>> {
+        self.send_job("load_rebase_plan", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.load_rebase_plan(onto).await
+                }
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Interactive rebase is not supported on remote repositories")
+                }
+            }
+        })
+    }
+
+    pub fn start_interactive_rebase(
+        &mut self,
+        onto: String,
+        steps: Vec<RebaseStep>,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job(
+            "start_interactive_rebase",
+            None,
+            move |git_repo, _| async move {
+                match git_repo {
+                    RepositoryState::Local(LocalRepositoryState {
+                        backend,
+                        environment,
+                        ..
+                    }) => backend.start_interactive_rebase(onto, steps, environment).await,
+                    RepositoryState::Remote(_) => {
+                        anyhow::bail!("Interactive rebase is not supported on remote repositories")
+                    }
+                }
+            },
+        );
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
+    pub fn rebase_continue(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job("rebase_continue", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.rebase_continue(environment).await,
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Rebase continue is not supported on remote repositories")
+                }
+            }
+        });
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
+    pub fn rebase_skip(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job("rebase_skip", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.rebase_skip(environment).await,
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Rebase skip is not supported on remote repositories")
+                }
+            }
+        });
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
+    pub fn rebase_abort(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job("rebase_abort", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.rebase_abort(environment).await,
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Rebase abort is not supported on remote repositories")
+                }
+            }
+        });
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
+    pub fn merge_abort(&mut self, cx: &mut Context<Self>) -> oneshot::Receiver<Result<()>> {
+        let receiver = self.send_job("merge_abort", None, move |git_repo, _| async move {
+            match git_repo {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.merge_abort(environment).await,
+                RepositoryState::Remote(_) => {
+                    anyhow::bail!("Merge abort is not supported on remote repositories")
+                }
+            }
+        });
+        self.schedule_local_scan(cx);
+        receiver
+    }
+
+    fn schedule_local_scan(&mut self, cx: &mut Context<Self>) {
+        let scan_updates_tx =
+            self.git_store()
+                .and_then(|git_store| match &git_store.read(cx).state {
+                    GitStoreState::Local { downstream, .. } => Some(
+                        downstream
+                            .as_ref()
+                            .map(|downstream| downstream.updates_tx.clone()),
+                    ),
+                    _ => None,
+                });
+        if let Some(updates_tx) = scan_updates_tx {
+            self.schedule_scan(updates_tx, cx);
+        }
+    }
+
     pub fn show(&mut self, commit: String) -> oneshot::Receiver<Result<CommitDetails>> {
         let id = self.id;
         self.send_job("show", None, move |state, _cx| {
@@ -7402,6 +7854,52 @@ impl Repository {
             let _permit = object_read_limiter.acquire_arc().await;
             let state = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
             Self::show_internal(state, id, sha).await
+        })
+    }
+
+    pub fn load_file_history(
+        &self,
+        path: RepoPath,
+        limit: usize,
+        cx: &App,
+    ) -> Task<Result<Vec<CommitDetails>>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            let state = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
+            match state {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.load_file_history(path, limit).await
+                }
+                RepositoryState::Remote(_) => Ok(Vec::new()),
+            }
+        })
+    }
+
+    pub fn load_file_at_revision(
+        &self,
+        path: RepoPath,
+        revision: String,
+        cx: &App,
+    ) -> Task<Result<Option<String>>> {
+        let repository_state = self.repository_state.clone();
+        let object_read_limiter = self.object_read_limiter.clone();
+        cx.background_spawn(async move {
+            let _permit = object_read_limiter.acquire_arc().await;
+            let state = repository_state.await.map_err(|err| anyhow::anyhow!(err))?;
+            match state {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    let mut contents = backend
+                        .load_revisions(vec![format!("{revision}:{}", path.as_unix_str())])
+                        .await?;
+                    match contents.pop().flatten() {
+                        Some(bytes) => Ok(Some(decode_git_text(bytes)?)),
+                        None => Ok(None),
+                    }
+                }
+                RepositoryState::Remote(_) => Ok(None),
+            }
         })
     }
 

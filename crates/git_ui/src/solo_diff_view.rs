@@ -66,6 +66,7 @@ pub struct SoloDiffView {
     workspace: WeakEntity<Workspace>,
     showing_full_file: bool,
     load_diff_base_task: Option<LoadDiffTask>,
+    _editor_subscription: Subscription,
     _settings_subscription: Subscription,
 }
 
@@ -74,6 +75,18 @@ impl SoloDiffView {
         entry: GitStatusEntry,
         repository: Entity<Repository>,
         diff_base: DiffBase,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Task<Result<Entity<Self>>> {
+        Self::open_or_focus_preview(entry, repository, diff_base, false, workspace, window, cx)
+    }
+
+    pub fn open_or_focus_preview(
+        entry: GitStatusEntry,
+        repository: Entity<Repository>,
+        diff_base: DiffBase,
+        preview: bool,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut App,
@@ -93,6 +106,12 @@ impl SoloDiffView {
         if let Some(existing) = existing {
             workspace.update(cx, |workspace, cx| {
                 workspace.activate_item(&existing, true, true, window, cx);
+                if !preview && let Some(pane) = workspace.pane_for(&existing) {
+                    pane.update(cx, |pane, cx| {
+                        pane.unpreview_item_if_preview(existing.item_id());
+                        cx.notify();
+                    });
+                }
             });
             return Task::ready(Ok(existing));
         }
@@ -133,7 +152,22 @@ impl SoloDiffView {
                     )
                 });
 
-                workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+                let destination_index = if preview {
+                    let active_pane = workspace.active_pane().clone();
+                    active_pane.update(cx, |pane, cx| {
+                        pane.replace_preview_item_id(view.item_id(), window, cx)
+                    })
+                } else {
+                    None
+                };
+
+                workspace.add_item_to_active_pane(
+                    Box::new(view.clone()),
+                    destination_index,
+                    true,
+                    window,
+                    cx,
+                );
 
                 view
             })
@@ -238,6 +272,15 @@ impl SoloDiffView {
             editor
         });
 
+        let editor_subscription = cx.subscribe(
+            &loaded_diff_buffer.main_buffer,
+            |_, _, event: &language::BufferEvent, cx| {
+                if matches!(event, language::BufferEvent::Edited { .. }) {
+                    cx.emit(EditorEvent::BufferEdited);
+                }
+            },
+        );
+
         let mut previous_diff_view_style = EditorSettings::get_global(cx).diff_view_style;
         let settings_subscription =
             cx.observe_global_in::<SettingsStore>(window, move |this, window, cx| {
@@ -263,6 +306,7 @@ impl SoloDiffView {
             workspace: workspace.downgrade(),
             showing_full_file,
             load_diff_base_task: None,
+            _editor_subscription: editor_subscription,
             _settings_subscription: settings_subscription,
         }
     }

@@ -14226,3 +14226,101 @@ fn entry_row_bounds(panel: &ProjectPanel, entry_id: ProjectEntryId) -> Bounds<Pi
         size(viewport.size.width, row_height),
     )
 }
+
+#[gpui::test]
+async fn test_project_panel_header_toolbar_buttons_and_reveal_active_file(
+    cx: &mut TestAppContext,
+) {
+    init_test_with_editor(cx);
+    let (panel, mut cx) = open_panel_with_tree(
+        json!({
+            "alpha": {
+                "nested": {
+                    "target.rs": "fn main() {}\n"
+                }
+            },
+            "README.md": "# hello\n"
+        }),
+        size(px(900.), px(600.)),
+        cx,
+    )
+    .await;
+
+    assert!(
+        cx.debug_bounds("project-panel-header-toolbar").is_some(),
+        "header toolbar should render"
+    );
+    for selector in [
+        "project-panel-btn-new-file",
+        "project-panel-btn-new-folder",
+        "project-panel-btn-refresh",
+        "project-panel-btn-collapse-all",
+        "project-panel-btn-reveal-active",
+    ] {
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "toolbar button `{selector}` should render"
+        );
+    }
+
+    // Open a nested file in the workspace so Reveal Active File has a target.
+    let (workspace, worktree_id, target_entry_id) = panel.read_with(&cx, |panel, cx| {
+        let workspace = panel.workspace.upgrade().expect("workspace alive");
+        let worktree = panel
+            .project
+            .read(cx)
+            .visible_worktrees(cx)
+            .next()
+            .expect("worktree present");
+        let worktree_id = worktree.read(cx).id();
+        let entry_id = worktree
+            .read(cx)
+            .entry_for_path(rel_path("alpha/nested/target.rs"))
+            .expect("target.rs exists")
+            .id;
+        (workspace, worktree_id, entry_id)
+    });
+
+    workspace
+        .update_in(&mut cx, |workspace, window, cx| {
+            workspace.open_path(
+                (worktree_id, rel_path("alpha/nested/target.rs")),
+                None,
+                true,
+                window,
+                cx,
+            )
+        })
+        .await
+        .expect("open target.rs");
+    cx.run_until_parked();
+
+    // Collapse all directories via clicking the Collapse All toolbar button.
+    let collapse_btn = cx
+        .debug_bounds("project-panel-btn-collapse-all")
+        .expect("collapse-all button bounds");
+    cx.simulate_click(collapse_btn.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    // Click Refresh to verify it runs cleanly without errors.
+    let refresh_btn = cx
+        .debug_bounds("project-panel-btn-refresh")
+        .expect("refresh button bounds");
+    cx.simulate_click(refresh_btn.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    // Click Reveal Active File and confirm target.rs is revealed and selected.
+    let reveal_btn = cx
+        .debug_bounds("project-panel-btn-reveal-active")
+        .expect("reveal-active button bounds");
+    cx.simulate_click(reveal_btn.center(), Modifiers::none());
+    cx.run_until_parked();
+
+    panel.read_with(&cx, |panel, _| {
+        assert_eq!(
+            panel.selection.map(|selected| selected.entry_id),
+            Some(target_entry_id),
+            "clicking Reveal Active File should expand and select the active editor's file"
+        );
+    });
+}

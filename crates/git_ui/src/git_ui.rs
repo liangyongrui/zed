@@ -46,15 +46,19 @@ pub mod commit_tooltip;
 pub mod commit_view;
 mod conflict_view;
 mod diff_multibuffer;
+pub mod file_timeline;
 pub mod git_graph;
 pub mod git_panel;
 mod git_panel_settings;
 pub mod git_picker;
 mod git_runtime_diagnostics;
 mod git_timestamp;
+pub mod local_history;
+pub mod merge_view;
 pub mod multi_diff_view;
 pub mod picker_prompt;
 pub mod project_diff;
+pub mod rebase_modal;
 pub(crate) mod remote_output;
 pub mod repository_selector;
 pub mod solo_diff_view;
@@ -105,6 +109,18 @@ pub fn init(cx: &mut App) {
         cx,
     );
 
+    git_ui_core::set_file_timeline_opener(
+        |workspace, project_path, window, cx| {
+            file_timeline::FileTimelineView::open_for_project_path(
+                workspace,
+                project_path,
+                window,
+                cx,
+            );
+        },
+        cx,
+    );
+
     cx.observe_new(|editor: &mut Editor, _, cx| {
         conflict_view::register_editor(editor, editor.buffer().clone(), cx);
     })
@@ -119,6 +135,8 @@ pub fn init(cx: &mut App) {
         git_panel::register(workspace);
         repository_selector::register(workspace);
         git_picker::register(workspace);
+        local_history::register_local_history_recorder(workspace, cx);
+        file_timeline::register(workspace, cx);
 
         workspace.register_action(
             |workspace, action: &zed_actions::CreateWorktree, window, cx| {
@@ -134,6 +152,23 @@ pub fn init(cx: &mut App) {
                 );
             },
         );
+
+        workspace.register_action(|workspace, _: &merge_view::OpenMergeView, window, cx| {
+            let Some(repository) = workspace.project().read(cx).active_repository(cx) else {
+                return;
+            };
+            let repo_path = workspace
+                .active_item(cx)
+                .and_then(|item| item.project_path(cx))
+                .and_then(|project_path| {
+                    repository
+                        .read(cx)
+                        .project_path_to_repo_path(&project_path, cx)
+                });
+            if let Some(repo_path) = repo_path {
+                merge_view::MergeView::open(repo_path, repository, workspace, window, cx);
+            }
+        });
 
         workspace.register_action(|workspace, _: &zed_actions::git::Worktree, window, cx| {
             let focused_dock = workspace.focused_dock_position(window, cx);
@@ -669,6 +704,99 @@ impl Render for CreateTagModal {
     }
 }
 
+struct CreateBranchAtCommitModal {
+    commit: Oid,
+    editor: Entity<Editor>,
+    repo: Entity<Repository>,
+    workspace: WeakEntity<Workspace>,
+}
+
+impl CreateBranchAtCommitModal {
+    fn new(
+        commit: Oid,
+        repo: Entity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let editor = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text("New branch name", window, cx);
+            editor
+        });
+        Self {
+            commit,
+            editor,
+            repo,
+            workspace,
+        }
+    }
+
+    fn cancel(&mut self, _: &Cancel, _window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(DismissEvent);
+    }
+
+    fn confirm(&mut self, _: &Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        let branch_name = self.editor.read(cx).text(cx).trim().to_string();
+        if branch_name.is_empty() {
+            return;
+        }
+
+        let repo = self.repo.clone();
+        let commit_sha = self.commit.to_string();
+        let short_sha = self.commit.display_short();
+        let workspace = self.workspace.clone();
+        let success_message = format!("Created and switched to branch \"{branch_name}\" at {short_sha}");
+        cx.spawn(async move |_, cx| {
+            repo.update(cx, |repo, _| repo.create_branch(branch_name, Some(commit_sha)))
+                .await??;
+
+            workspace
+                .update(cx, |workspace, cx| {
+                    let toast = StatusToast::new(success_message, cx, |this, _| this);
+                    workspace.toggle_status_toast(toast, cx);
+                })
+                .log_err();
+            Ok(())
+        })
+        .detach_and_prompt_err("Failed to create branch", window, cx, |error, _, _| {
+            Some(error.to_string())
+        });
+        cx.emit(DismissEvent);
+    }
+}
+
+impl EventEmitter<DismissEvent> for CreateBranchAtCommitModal {}
+impl ModalView for CreateBranchAtCommitModal {}
+impl Focusable for CreateBranchAtCommitModal {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor.focus_handle(cx)
+    }
+}
+
+impl Render for CreateBranchAtCommitModal {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = format!("Create Branch at {}", self.commit.display_short());
+        v_flex()
+            .key_context("CreateBranchAtCommitModal")
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(Self::confirm))
+            .elevation_2(cx)
+            .w(rems(34.))
+            .child(
+                h_flex()
+                    .px_3()
+                    .pt_2()
+                    .pb_1()
+                    .w_full()
+                    .gap_1p5()
+                    .child(Icon::new(IconName::GitBranch).size(IconSize::XSmall))
+                    .child(Headline::new(title).size(HeadlineSize::XSmall)),
+            )
+            .child(div().px_3().pb_3().w_full().child(self.editor.clone()))
+    }
+}
+
 fn rename_current_branch(
     workspace: &mut Workspace,
     window: &mut Window,
@@ -723,6 +851,19 @@ pub(crate) fn create_tag_at_commit(
     let workspace_handle = cx.weak_entity();
     workspace.toggle_modal(window, cx, |window, cx| {
         CreateTagModal::new(commit, at_head, repo, workspace_handle, window, cx)
+    });
+}
+
+pub(crate) fn create_branch_at_commit(
+    commit: Oid,
+    repo: Entity<Repository>,
+    workspace: &mut Workspace,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let workspace_handle = cx.weak_entity();
+    workspace.toggle_modal(window, cx, |window, cx| {
+        CreateBranchAtCommitModal::new(commit, repo, workspace_handle, window, cx)
     });
 }
 

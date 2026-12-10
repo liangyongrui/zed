@@ -6602,4 +6602,49 @@ mod tests {
             "SplittableEditor should be able to act as Editor"
         );
     }
+
+    #[gpui::test]
+    async fn test_split_diff_ribbon_restore_button(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+        use rope::Point;
+
+        let (editor, cx) = init_test(cx, SoftWrap::None, DiffViewStyle::Split).await;
+
+        let base_text = "aaa\nbbb\nccc\n";
+        let current_text = "aaa\nbbb modified\nccc\n";
+        let (buffer, diff) = buffer_with_diff(base_text, current_text, cx);
+
+        editor.update(cx, |editor, cx| {
+            let path = PathKey::sorted(0);
+            editor.update_excerpts_for_path(
+                path,
+                buffer.clone(),
+                vec![Point::new(0, 0)..buffer.read(cx).max_point()],
+                0,
+                diff.clone(),
+                cx,
+            );
+        });
+
+        let workspace = editor.read_with(cx, |editor, _| editor.workspace.clone());
+        workspace
+            .update_in(cx, |workspace, window, cx| {
+                workspace.add_item_to_center(Box::new(editor.clone()), window, cx);
+            })
+            .expect("workspace should exist");
+        cx.run_until_parked();
+
+        let restore_bounds = cx
+            .debug_bounds("split-diff-restore-hunk-0")
+            .expect("split diff ribbon should render a restore button for the modified hunk");
+
+        cx.simulate_click(restore_bounds.center(), Modifiers::none());
+        cx.run_until_parked();
+
+        assert_eq!(
+            buffer.read_with(cx, |buffer, _| buffer.text()),
+            base_text,
+            "clicking the ribbon restore button should restore the hunk to base text"
+        );
+    }
 }

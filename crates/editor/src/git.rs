@@ -1617,6 +1617,165 @@ impl Editor {
         .detach_and_log_err(cx);
     }
 
+    pub(super) fn toggle_line_staged(
+        &mut self,
+        _: &::git::ToggleLineStaged,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.snapshot(window, cx);
+        let anchor_ranges: Vec<_> = self
+            .selections
+            .disjoint_anchors()
+            .iter()
+            .map(|selection| selection.range())
+            .collect();
+        let selection_points: Vec<Range<Point>> = self
+            .selections
+            .disjoint_anchors()
+            .iter()
+            .map(|selection| {
+                let start = selection.start.to_point(&snapshot.buffer_snapshot());
+                let end = selection.end.to_point(&snapshot.buffer_snapshot());
+                start..end
+            })
+            .collect();
+        let task = self.save_buffers_for_ranges_if_needed(&anchor_ranges, cx);
+        cx.spawn_in(window, async move |this, cx| {
+            task.await?;
+            this.update_in(cx, |this, window, cx| {
+                for range in selection_points {
+                    let end_row = if range.end.row > range.start.row && range.end.column == 0 {
+                        range.end.row - 1
+                    } else {
+                        range.end.row
+                    };
+                    this.toggle_line_staged_for_multibuffer_rows(
+                        MultiBufferRow(range.start.row)..=MultiBufferRow(end_row),
+                        window,
+                        cx,
+                    );
+                }
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    pub(crate) fn line_staging_state_for_row(
+        &self,
+        row: DisplayRow,
+        snapshot: &EditorSnapshot,
+        cx: &App,
+    ) -> Option<bool> {
+        let point = DisplayPoint::new(row, 0).to_point(snapshot);
+        let row_range =
+            Point::new(point.row, 0)..Point::new(point.row, snapshot.buffer_snapshot().line_len(MultiBufferRow(point.row)));
+        let hunk = snapshot
+            .buffer_snapshot()
+            .diff_hunks_in_range(row_range)
+            .find(|hunk| {
+                let start = hunk.row_range.start.0;
+                let end = hunk.row_range.end.0.max(start + 1);
+                point.row >= start && point.row < end
+            })?;
+        let multibuffer = self.buffer().read(cx);
+        let diff = multibuffer.diff_for(hunk.buffer_id)?;
+        let operations = diff.read(cx).operations()?;
+        if !operations.supports_line_staging() {
+            return None;
+        }
+        let is_staged = if !operations.supports_unstaging() {
+            false
+        } else if !operations.supports_staging() {
+            true
+        } else {
+            !hunk.status.has_secondary_hunk()
+        };
+        Some(is_staged)
+    }
+
+    pub(crate) fn toggle_line_staged_at_row(
+        &mut self,
+        row: DisplayRow,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.snapshot(window, cx);
+        let point = DisplayPoint::new(row, 0).to_point(&snapshot);
+        let anchor = snapshot.buffer_snapshot().anchor_before(point);
+        let task = self.save_buffers_for_ranges_if_needed(&[anchor..anchor], cx);
+        let mb_row = MultiBufferRow(point.row);
+        cx.spawn_in(window, async move |this, cx| {
+            task.await?;
+            this.update_in(cx, |this, window, cx| {
+                this.toggle_line_staged_for_multibuffer_rows(mb_row..=mb_row, window, cx);
+            })
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn toggle_line_staged_for_multibuffer_rows(
+        &mut self,
+        rows: std::ops::RangeInclusive<MultiBufferRow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.snapshot(window, cx);
+        let buffer_snapshot = snapshot.buffer_snapshot();
+        let start_point = Point::new(rows.start().0, 0);
+        let end_point = Point::new(rows.end().0, buffer_snapshot.line_len(*rows.end()));
+        let Some((buffer_snapshot_inner, start_buffer_point)) =
+            buffer_snapshot.point_to_buffer_point(start_point)
+        else {
+            return;
+        };
+        let end_buffer_row = buffer_snapshot
+            .point_to_buffer_point(end_point)
+            .filter(|(b, _)| b.remote_id() == buffer_snapshot_inner.remote_id())
+            .map(|(_, point)| point.row)
+            .unwrap_or(start_buffer_point.row);
+        let buffer_id = buffer_snapshot_inner.remote_id();
+
+        let hunks: Vec<_> = buffer_snapshot
+            .diff_hunks_in_range(start_point..end_point)
+            .filter(|hunk| hunk.buffer_id == buffer_id)
+            .collect();
+        if hunks.is_empty() {
+            return;
+        }
+
+        let multibuffer = self.buffer().read(cx);
+        let Some(diff) = multibuffer.diff_for(buffer_id) else {
+            return;
+        };
+        let Some(operations) = diff.read(cx).operations() else {
+            return;
+        };
+        if !operations.supports_line_staging() {
+            return;
+        }
+        let main_buffer_id = diff.read(cx).snapshot(cx).buffer_id();
+        let buffer = multibuffer.buffer(main_buffer_id).or_else(|| {
+            self.project
+                .as_ref()
+                .and_then(|project| project.read(cx).buffer_for_id(main_buffer_id, cx))
+        });
+
+        let should_stage = if !operations.supports_unstaging() {
+            true
+        } else if !operations.supports_staging() {
+            false
+        } else {
+            hunks.iter().any(|hunk| hunk.status.has_secondary_hunk())
+        };
+        let row_range = start_buffer_point.row..=end_buffer_row.max(start_buffer_point.row);
+        if should_stage {
+            operations.stage_lines(diff, buffer, row_range, cx);
+        } else {
+            operations.unstage_lines(diff, buffer, row_range, cx);
+        }
+    }
+
     pub(super) fn stage_and_next(
         &mut self,
         _: &::git::StageAndNext,
@@ -2165,7 +2324,7 @@ impl Editor {
         }
     }
 
-    fn restore_hunks_in_ranges(
+    pub(crate) fn restore_hunks_in_ranges(
         &mut self,
         ranges: Vec<Range<Point>>,
         window: &mut Window,

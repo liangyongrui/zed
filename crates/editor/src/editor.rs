@@ -2843,7 +2843,8 @@ impl Editor {
         }
 
         if let Some(singleton_buffer) = self.buffer.read(cx).as_singleton() {
-            if let Some(extension) = singleton_buffer.read(cx).file().and_then(|file| {
+            let buffer_ref = singleton_buffer.read(cx);
+            if let Some(extension) = buffer_ref.file().and_then(|file| {
                 Some(
                     file.full_path(cx)
                         .extension()?
@@ -2852,6 +2853,9 @@ impl Editor {
                 )
             }) {
                 key_context.set("extension", extension);
+            }
+            if let Some(language) = buffer_ref.language() {
+                key_context.set("language_name", language.name().to_string());
             }
         } else {
             key_context.add("multibuffer");

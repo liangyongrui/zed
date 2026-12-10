@@ -419,6 +419,22 @@ actions!(
         /// Toggles a block quote (`> `) prefix on the selected lines (or the
         /// current line) while in Markdown files.
         ToggleBlockQuote,
+        /// Toggles bold (`**...**`) formatting in Markdown files.
+        ToggleBold,
+        /// Toggles italic (`*...*`) formatting in Markdown files.
+        ToggleItalic,
+        /// Toggles strikethrough (`~~...~~`) formatting in Markdown files.
+        ToggleStrikethrough,
+        /// Toggles inline code (`` `...` ``) formatting in Markdown files.
+        ToggleInlineCode,
+        /// Inserts a Markdown link (`[text](url)`), auto-filling clipboard URLs.
+        InsertLink,
+        /// Toggles a Markdown task list checkbox (`- [ ] ` / `- [x] `).
+        ToggleTaskCheckbox,
+        /// Increases the Markdown heading level (`#` .. `######`) on selected lines.
+        IncreaseHeadingLevel,
+        /// Decreases the Markdown heading level (`######` .. plain text) on selected lines.
+        DecreaseHeadingLevel,
     ]
 );
 

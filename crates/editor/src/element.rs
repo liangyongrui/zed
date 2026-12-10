@@ -653,6 +653,7 @@ impl EditorElement {
         }
         register_action(editor, window, Editor::toggle_selected_diff_hunks);
         register_action(editor, window, Editor::toggle_staged_selected_diff_hunks);
+        register_action(editor, window, Editor::toggle_line_staged);
         register_action(editor, window, Editor::stage_and_next);
         register_action(editor, window, Editor::unstage_and_next);
         register_action(editor, window, Editor::expand_all_diff_hunks);
@@ -774,6 +775,14 @@ impl EditorElement {
             register_action(editor, window, Editor::toggle_comments);
             register_action(editor, window, Editor::toggle_block_comments);
             register_action(editor, window, Editor::toggle_markdown_block_quote);
+            register_action(editor, window, Editor::toggle_markdown_bold);
+            register_action(editor, window, Editor::toggle_markdown_italic);
+            register_action(editor, window, Editor::toggle_markdown_strikethrough);
+            register_action(editor, window, Editor::toggle_markdown_inline_code);
+            register_action(editor, window, Editor::insert_markdown_link);
+            register_action(editor, window, Editor::toggle_markdown_task_checkbox);
+            register_action(editor, window, Editor::increase_markdown_heading_level);
+            register_action(editor, window, Editor::decrease_markdown_heading_level);
             register_action(editor, window, Editor::unwrap_syntax_node);
             register_action(editor, window, Editor::accept_next_word_edit_prediction);
             register_action(editor, window, Editor::accept_next_line_edit_prediction);
@@ -2641,6 +2650,52 @@ impl EditorElement {
                     )
                 })
                 .collect_vec()
+        })
+    }
+
+    fn layout_gutter_line_stage_button(
+        &self,
+        gutter: &Gutter,
+        row: DisplayRow,
+        is_staged: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Option<AnyElement> {
+        if self.split_side == Some(SplitSide::Left) {
+            return None;
+        }
+        let editor = self.editor.clone();
+        self.editor.update(cx, |_, cx| {
+            gutter.layout_item_skipping_folds(
+                row,
+                |_cx, _| {
+                    let toggle_state = if is_staged {
+                        ui::ToggleState::Selected
+                    } else {
+                        ui::ToggleState::Unselected
+                    };
+                    let editor = editor.clone();
+                    let label = if is_staged {
+                        "Unstage Line"
+                    } else {
+                        "Stage Line"
+                    };
+                    ui::Checkbox::new(("gutter-line-stage-checkbox", row.0 as usize), toggle_state)
+                        .fill()
+                        .tooltip(move |_, cx| {
+                            Tooltip::for_action(label, &::git::ToggleLineStaged, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            editor.update(cx, |editor, cx| {
+                                editor.toggle_line_staged_at_row(row, window, cx);
+                            });
+                        })
+                        .into_any_element()
+                },
+                window,
+                cx,
+            )
         })
     }
 
@@ -7176,6 +7231,27 @@ pub fn render_breadcrumb_text(
 
     let element = h_flex().flex_grow_1().text_ui(cx);
 
+    let editor_entity = active_item.downcast::<Editor>();
+    let editor = editor_entity.as_ref().map(|editor| editor.downgrade());
+
+    let project_path = active_item.project_path(cx);
+    let has_project_path = project_path.is_some();
+
+    if !multibuffer_header
+        && let Some(editor_entity) = editor_entity
+    {
+        return render_interactive_editor_breadcrumbs(
+            segments,
+            breadcrumb_font,
+            prefix,
+            editor_entity,
+            active_item.is_dirty(cx),
+            project_path,
+            window,
+            cx,
+        );
+    }
+
     let prefix_end_ix = cmp::min(segments.len(), MAX_SEGMENTS / 2);
     let suffix_start_ix = cmp::max(
         prefix_end_ix,
@@ -7233,12 +7309,6 @@ pub fn render_breadcrumb_text(
     } else {
         breadcrumbs_stack
     };
-
-    let editor = active_item
-        .downcast::<Editor>()
-        .map(|editor| editor.downgrade());
-
-    let has_project_path = active_item.project_path(cx).is_some();
 
     match editor {
         Some(editor) => element
@@ -7318,6 +7388,457 @@ pub fn render_breadcrumb_text(
             .child(breadcrumbs)
             .into_any_element(),
     }
+}
+
+fn render_interactive_editor_breadcrumbs(
+    mut segments: Vec<HighlightedText>,
+    breadcrumb_font: Option<Font>,
+    prefix: Option<gpui::AnyElement>,
+    editor_entity: Entity<Editor>,
+    is_dirty: bool,
+    project_path: Option<project::ProjectPath>,
+    window: &mut Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    const MAX_SYMBOL_SEGMENTS: usize = 10;
+
+    let mut base_text_style = window.text_style();
+    if let Some(font) = &breadcrumb_font {
+        base_text_style.font_family = font.family.clone();
+        base_text_style.font_features = font.features.clone();
+        base_text_style.font_style = font.style;
+        base_text_style.font_weight = font.weight;
+    }
+    base_text_style.color = Color::Muted.color(cx);
+
+    let editor_weak = editor_entity.downgrade();
+    let project_weak = editor_entity.read(cx).project().map(|p| p.downgrade());
+    let workspace_weak = editor_entity.read(cx).workspace().map(|w| w.downgrade());
+    let show_dirty_filename = !workspace::TabBarSettings::get_global(cx).show && is_dirty;
+
+    let mut items: Vec<gpui::AnyElement> = Vec::new();
+    let mut path_segment_rendered = false;
+
+    if let (Some(project_path), Some(project_weak), Some(workspace_weak)) = (
+        project_path.as_ref(),
+        project_weak.as_ref(),
+        workspace_weak.as_ref(),
+    ) && !segments.is_empty()
+    {
+        let mut path_parts: Vec<(String, Arc<util::rel_path::RelPath>, Arc<util::rel_path::RelPath>)> =
+            Vec::new();
+        let mut ancestors: Vec<Arc<util::rel_path::RelPath>> = project_path
+            .path
+            .ancestors()
+            .filter(|p| !p.is_empty())
+            .map(Arc::from)
+            .collect();
+        ancestors.reverse();
+        for full_path in ancestors {
+            let label = full_path.file_name().unwrap_or_default().to_string();
+            let parent_dir: Arc<util::rel_path::RelPath> = full_path
+                .parent()
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::from(util::rel_path::RelPath::empty()));
+            path_parts.push((label, parent_dir, full_path));
+        }
+
+        if !path_parts.is_empty() {
+            path_segment_rendered = true;
+            let last_idx = path_parts.len() - 1;
+            let worktree_id = project_path.worktree_id;
+
+            for (idx, (label_text, parent_dir, selected_child)) in path_parts.into_iter().enumerate() {
+                let is_file = idx == last_idx;
+                let mut text_style = base_text_style.clone();
+                if is_file {
+                    text_style.color = if show_dirty_filename {
+                        Color::Accent.color(cx)
+                    } else {
+                        Color::Default.color(cx)
+                    };
+                }
+
+                let workspace_for_menu = workspace_weak.clone();
+                let project_for_menu = project_weak.clone();
+                let parent_for_menu = parent_dir.clone();
+                let selected_for_menu = selected_child.clone();
+                let editor_for_copy = editor_weak.clone();
+                let tooltip_hint = if is_file {
+                    "Click to Switch Sibling File • Right-Click to Copy Path"
+                } else {
+                    "Click to Browse Folder • Right-Click to Copy Path"
+                };
+
+                let trigger = ButtonLike::new(("breadcrumb-path-btn", idx))
+                    .style(ButtonStyle::Transparent)
+                    .tooltip(Tooltip::text(tooltip_hint))
+                    .on_right_click(move |_, _, cx| {
+                        copy_editor_abs_path(&editor_for_copy, cx);
+                    })
+                    .child(
+                        StyledText::new(label_text)
+                            .with_default_highlights(&text_style, Vec::new()),
+                    );
+
+                let popover = ui::PopoverMenu::new(("breadcrumb-path-menu", idx))
+                    .anchor(gpui::Anchor::TopLeft)
+                    .attach(gpui::Anchor::BottomLeft)
+                    .trigger(trigger)
+                    .menu(move |window, cx| {
+                        let workspace = workspace_for_menu.clone();
+                        let project = project_for_menu.clone();
+                        let parent = parent_for_menu.clone();
+                        let selected = selected_for_menu.clone();
+                        Some(ui::ContextMenu::build(window, cx, move |menu, _window, cx| {
+                            populate_directory_breadcrumb_menu(
+                                menu,
+                                workspace,
+                                project,
+                                worktree_id,
+                                parent,
+                                Some(selected),
+                                0,
+                                cx,
+                            )
+                        }))
+                    });
+
+                items.push(
+                    div()
+                        .debug_selector(move || {
+                            if is_file {
+                                "breadcrumb-path-file".into()
+                            } else {
+                                format!("breadcrumb-path-dir-{idx}")
+                            }
+                        })
+                        .child(popover)
+                        .into_any_element(),
+                );
+            }
+            // Drop raw segment 0 because we rendered its individual path components.
+            segments.remove(0);
+        }
+    }
+
+    // If path wasn't split (e.g., untitled buffer), render segment 0 as a normal clickable outline trigger.
+    let mut symbol_segments = segments;
+    if symbol_segments.len() > MAX_SYMBOL_SEGMENTS {
+        let keep_head = MAX_SYMBOL_SEGMENTS / 2;
+        let keep_tail_start = symbol_segments.len() - (MAX_SYMBOL_SEGMENTS / 2);
+        symbol_segments.splice(
+            keep_head..keep_tail_start,
+            Some(HighlightedText {
+                text: "⋯".into(),
+                highlights: vec![],
+            }),
+        );
+    }
+
+    for (sym_idx, segment) in symbol_segments.into_iter().enumerate() {
+        let raw_text = segment.text.replace('\n', " ");
+        let active_symbol_text = raw_text.clone();
+        let editor_for_menu = editor_weak.clone();
+        let editor_for_copy = editor_weak.clone();
+        let is_fallback_path = !path_segment_rendered && sym_idx == 0;
+        let label_el = if is_fallback_path
+            && show_dirty_filename
+            && let Some(styled) = apply_dirty_filename_style(&segment, &base_text_style, cx)
+        {
+            styled
+        } else {
+            StyledText::new(raw_text)
+                .with_default_highlights(&base_text_style, segment.highlights)
+                .into_any()
+        };
+
+        let trigger = ButtonLike::new(("breadcrumb-symbol-btn", sym_idx))
+            .style(ButtonStyle::Transparent)
+            .tooltip(Tooltip::text("Click to Jump to Outline Symbol"))
+            .on_right_click(move |_, _, cx| {
+                copy_editor_abs_path(&editor_for_copy, cx);
+            })
+            .child(label_el);
+
+        let popover = ui::PopoverMenu::new(("breadcrumb-symbol-menu", sym_idx))
+            .anchor(gpui::Anchor::TopLeft)
+            .attach(gpui::Anchor::BottomLeft)
+            .trigger(trigger)
+            .menu(move |window, cx| {
+                let editor = editor_for_menu.clone();
+                let active_text = active_symbol_text.clone();
+                Some(ui::ContextMenu::build(window, cx, move |menu, _window, cx| {
+                    populate_outline_breadcrumb_menu(menu, editor, &active_text, cx)
+                }))
+            });
+
+        items.push(
+            div()
+                .debug_selector(move || format!("breadcrumb-symbol-{sym_idx}"))
+                .child(popover)
+                .into_any_element(),
+        );
+    }
+
+    let breadcrumbs = Itertools::intersperse_with(items.into_iter(), || {
+        Label::new("›")
+            .size(LabelSize::Small)
+            .color(Color::Placeholder)
+            .into_any_element()
+    });
+
+    let breadcrumbs_stack = h_flex().items_center().gap_0p5().children(breadcrumbs);
+    let content = if let Some(prefix) = prefix {
+        h_flex().items_center().gap_1().child(prefix).child(breadcrumbs_stack)
+    } else {
+        breadcrumbs_stack
+    };
+
+    h_flex()
+        .id("breadcrumb_container")
+        .flex_grow_1()
+        .text_ui(cx)
+        .overflow_x_scroll()
+        .child(content)
+        .into_any_element()
+}
+
+fn copy_editor_abs_path(editor: &WeakEntity<Editor>, cx: &mut App) {
+    if let Some(abs_path) = editor
+        .upgrade()
+        .and_then(|editor| editor.update(cx, |editor, cx| editor.target_file_abs_path(cx)))
+        && let Some(path_str) = abs_path.to_str()
+    {
+        cx.write_to_clipboard(ClipboardItem::new_string(path_str.to_string()));
+    }
+}
+
+fn populate_directory_breadcrumb_menu(
+    mut menu: ui::ContextMenu,
+    workspace: WeakEntity<workspace::Workspace>,
+    project: WeakEntity<project::Project>,
+    worktree_id: project::WorktreeId,
+    dir_path: Arc<util::rel_path::RelPath>,
+    selected_child_path: Option<Arc<util::rel_path::RelPath>>,
+    depth: usize,
+    cx: &mut App,
+) -> ui::ContextMenu {
+    const MAX_ENTRIES: usize = 80;
+    const MAX_SUBMENU_DEPTH: usize = 4;
+
+    let Some(project_entity) = project.upgrade() else {
+        return menu;
+    };
+    let Some(worktree) = project_entity.read(cx).worktree_for_id(worktree_id, cx) else {
+        return menu;
+    };
+
+    let mut entries: Vec<(String, Arc<util::rel_path::RelPath>, project::ProjectEntryId, bool)> = {
+        let worktree_ref = worktree.read(cx);
+        worktree_ref
+            .child_entries(&dir_path)
+            .filter(|entry| {
+                let is_selected = selected_child_path
+                    .as_deref()
+                    .is_some_and(|selected| selected == entry.path.as_ref());
+                if is_selected {
+                    return true;
+                }
+                if entry.is_ignored {
+                    return false;
+                }
+                entry
+                    .path
+                    .file_name()
+                    .is_some_and(|name| name != ".git")
+            })
+            .filter_map(|entry| {
+                let name = entry.path.file_name()?.to_string();
+                Some((name, entry.path.clone(), entry.id, entry.is_dir()))
+            })
+            .collect()
+    };
+
+    entries.sort_by(|a, b| {
+        b.3.cmp(&a.3)
+            .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    if entries.is_empty() {
+        return menu.label("Empty directory");
+    }
+
+    let total_entries = entries.len();
+    for (name, entry_path, entry_id, is_dir) in entries.into_iter().take(MAX_ENTRIES) {
+        let is_selected = selected_child_path
+            .as_deref()
+            .is_some_and(|selected| selected == entry_path.as_ref());
+
+        if is_dir {
+            if depth < MAX_SUBMENU_DEPTH {
+                let ws = workspace.clone();
+                let proj = project.clone();
+                let sub_path = entry_path.clone();
+                let display_name = if is_selected {
+                    format!("{name} •")
+                } else {
+                    name
+                };
+                menu = menu.submenu_with_icon(
+                    display_name,
+                    IconName::Folder,
+                    move |sub_menu, _window, cx| {
+                        populate_directory_breadcrumb_menu(
+                            sub_menu,
+                            ws.clone(),
+                            proj.clone(),
+                            worktree_id,
+                            sub_path.clone(),
+                            None,
+                            depth + 1,
+                            cx,
+                        )
+                    },
+                );
+            } else {
+                let proj = project.clone();
+                menu = menu.entry(name, None, move |_window, cx| {
+                    proj.update(cx, |_, cx| {
+                        cx.emit(project::Event::RevealInProjectPanel(entry_id));
+                    })
+                    .log_err();
+                });
+            }
+        } else {
+            let ws = workspace.clone();
+            let open_path = project::ProjectPath {
+                worktree_id,
+                path: entry_path,
+            };
+            menu = menu.toggleable_entry(
+                name,
+                is_selected,
+                ui::IconPosition::Start,
+                None,
+                move |window, cx| {
+                    ws.update(cx, |workspace, cx| {
+                        workspace
+                            .open_path(open_path.clone(), None, true, window, cx)
+                            .detach_and_log_err(cx);
+                    })
+                    .log_err();
+                },
+            );
+        }
+    }
+
+    if total_entries > MAX_ENTRIES {
+        menu = menu
+            .separator()
+            .label(format!("… and {} more items", total_entries - MAX_ENTRIES));
+    }
+
+    menu
+}
+
+fn populate_outline_breadcrumb_menu(
+    mut menu: ui::ContextMenu,
+    editor: WeakEntity<Editor>,
+    active_symbol_text: &str,
+    cx: &mut App,
+) -> ui::ContextMenu {
+    const MAX_OUTLINE_ITEMS: usize = 100;
+
+    let Some(editor_entity) = editor.upgrade() else {
+        return menu;
+    };
+
+    let outline_entries: Vec<(String, Point, bool)> = {
+        let editor_ref = editor_entity.read(cx);
+        let Some(buffer) = editor_ref.buffer.read(cx).as_singleton() else {
+            return menu.label("No outline available");
+        };
+        let buffer_id = buffer.read(cx).remote_id();
+        let buffer_snapshot = buffer.read(cx).snapshot();
+
+        let items = editor_ref
+            .lsp_document_symbols
+            .get(&buffer_id)
+            .filter(|items| !items.is_empty())
+            .cloned()
+            .unwrap_or_else(|| {
+                let syntax = cx.theme().syntax().clone();
+                buffer_snapshot.outline(Some(&syntax)).items
+            });
+
+        items
+            .into_iter()
+            .take(MAX_OUTLINE_ITEMS)
+            .map(|item| {
+                let clean = item.text.replace('\n', " ");
+                let is_active = clean.trim() == active_symbol_text.trim();
+                let indent = "  ".repeat(item.depth.min(6));
+                let display = if clean.chars().count() > 56 {
+                    let cut = clean
+                        .char_indices()
+                        .nth(55)
+                        .map(|(idx, _)| idx)
+                        .unwrap_or(clean.len());
+                    format!("{indent}{}…", &clean[..cut])
+                } else {
+                    format!("{indent}{clean}")
+                };
+                let target_point = item.selection_range.start.to_point(&buffer_snapshot);
+                (
+                    display,
+                    Point::new(target_point.row, target_point.column),
+                    is_active,
+                )
+            })
+            .collect()
+    };
+
+    if outline_entries.is_empty() {
+        menu = menu.label("No outline symbols");
+    } else {
+        for (label, target_point, is_active) in outline_entries {
+            let editor_for_jump = editor.clone();
+            menu = menu.toggleable_entry(
+                label,
+                is_active,
+                ui::IconPosition::Start,
+                None,
+                move |window, cx| {
+                    editor_for_jump
+                        .update(cx, |editor, cx| {
+                            editor.change_selections(
+                                crate::SelectionEffects::scroll(crate::Autoscroll::center()),
+                                window,
+                                cx,
+                                |selections| {
+                                    selections.select_ranges([target_point..target_point]);
+                                },
+                            );
+                            editor.focus_handle(cx).focus(window, cx);
+                        })
+                        .log_err();
+                },
+            );
+        }
+    }
+
+    let editor_for_modal = editor.clone();
+    menu.separator()
+        .entry("Open Symbol Outline Picker", None, move |window, cx| {
+            if let Some((editor, callback)) = editor_for_modal
+                .upgrade()
+                .zip(zed_actions::outline::TOGGLE_OUTLINE.get())
+            {
+                callback(editor.to_any_view(), window, cx);
+            }
+        })
 }
 
 fn apply_dirty_filename_style(
@@ -9925,13 +10446,26 @@ impl Element for EditorElement {
                         && !breakpoint_rows.contains_key(&row)
                         && !run_indicator_rows.contains(&row)
                         && !bookmark_rows.contains(&row)
-                        && (show_bookmarks || show_breakpoints)
                     {
-                        let position = snapshot
-                            .display_point_to_anchor(DisplayPoint::new(row, 0), Bias::Right);
-                        breakpoints.extend(
-                            self.layout_gutter_hover_button(&gutter, position, row, window, cx),
-                        );
+                        let line_stage_state = self
+                            .editor
+                            .read(cx)
+                            .line_staging_state_for_row(row, &snapshot, cx);
+                        if let Some(is_staged) = line_stage_state {
+                            breakpoints.extend(self.layout_gutter_line_stage_button(
+                                &gutter,
+                                row,
+                                is_staged,
+                                window,
+                                cx,
+                            ));
+                        } else if show_bookmarks || show_breakpoints {
+                            let position = snapshot
+                                .display_point_to_anchor(DisplayPoint::new(row, 0), Bias::Right);
+                            breakpoints.extend(
+                                self.layout_gutter_hover_button(&gutter, position, row, window, cx),
+                            );
+                        }
                     }
 
                     let git_gutter_width = Self::gutter_strip_width(line_height, cx)

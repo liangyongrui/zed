@@ -5,6 +5,7 @@ use editor::SearchSettings;
 use gpui::{Action, App, ClickEvent, Entity, FocusHandle, IntoElement, actions};
 use project::search::SearchQuery;
 pub use project_search::ProjectSearchView;
+pub use search_panel::SearchPanel;
 use ui::{IconButtonShape, Tooltip, prelude::*};
 use util::paths::PathMatcher;
 use workspace::notifications::NotificationId;
@@ -20,6 +21,7 @@ use crate::project_search::ProjectSearchBar;
 pub mod buffer_search;
 pub mod project_search;
 pub(crate) mod search_bar;
+pub mod search_panel;
 pub mod search_status_button;
 pub mod text_finder;
 
@@ -27,6 +29,7 @@ pub fn init(cx: &mut App) {
     menu::init();
     buffer_search::init(cx);
     project_search::init(cx);
+    search_panel::init(cx);
     text_finder::init(cx);
 }
 

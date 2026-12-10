@@ -1,15 +1,16 @@
-use crate::{commit_view::CommitView, create_tag_at_commit};
-use git::Oid;
+use crate::{commit_view::CommitView, create_branch_at_commit, create_tag_at_commit};
+use git::{Oid, repository::ResetMode};
 use gpui::{
-    Action, ClipboardItem, Entity, FocusHandle, KeyContext, SharedString, WeakEntity, Window,
-    actions,
+    Action, ClipboardItem, Entity, FocusHandle, KeyContext, PromptLevel, SharedString, WeakEntity,
+    Window, actions,
 };
+use notifications::status_toast::StatusToast;
 use project::{GIT_COMMAND_TASK_TAG, git_store::Repository};
 
 use task::{TaskContext, TaskVariables, VariableName};
 use ui::{Color, ContextMenu, ContextMenuEntry, IconName, IconPosition, prelude::*};
 use util::ResultExt as _;
-use workspace::Workspace;
+use workspace::{Workspace, notifications::DetachAndPromptErr as _};
 
 actions!(
     git_graph,
@@ -149,6 +150,218 @@ pub(crate) fn commit_context_menu(
                         })
                         .log_err();
                 }
+            })
+            .when(repository.is_some(), |menu| {
+                let repo_for_branch = repository.clone();
+                let workspace_for_branch = workspace.clone();
+                let repo_for_cherry_pick = repository.clone();
+                let workspace_for_cherry_pick = workspace.clone();
+                let repo_for_revert = repository.clone();
+                let workspace_for_revert = workspace.clone();
+                let repo_for_rebase = repository.clone();
+                let workspace_for_rebase = workspace.clone();
+                let repo_for_reset = repository.clone();
+                let workspace_for_reset = workspace.clone();
+                let short_sha = sha.display_short();
+
+                menu.entry("Create Branch Here…", None, move |window, cx| {
+                    let Some(repository) = repo_for_branch.as_ref().and_then(WeakEntity::upgrade)
+                    else {
+                        return;
+                    };
+                    workspace_for_branch
+                        .update(cx, |workspace, cx| {
+                            create_branch_at_commit(sha, repository, workspace, window, cx);
+                        })
+                        .log_err();
+                })
+                .separator()
+                .entry("Cherry-Pick Commit", None, {
+                    let short_sha = short_sha.clone();
+                    move |window, cx| {
+                        let Some(repository) =
+                            repo_for_cherry_pick.as_ref().and_then(WeakEntity::upgrade)
+                        else {
+                            return;
+                        };
+                        let workspace = workspace_for_cherry_pick.clone();
+                        let receiver = repository.update(cx, |repo, cx| repo.cherry_pick(sha, cx));
+                        let success_msg = format!("Cherry-picked commit {short_sha}");
+                        cx.spawn(async move |cx| {
+                            receiver.await??;
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    let toast = StatusToast::new(success_msg, cx, |this, _| this);
+                                    workspace.toggle_status_toast(toast, cx);
+                                })
+                                .log_err();
+                            anyhow::Ok(())
+                        })
+                        .detach_and_prompt_err(
+                            "Failed to cherry-pick commit",
+                            window,
+                            cx,
+                            |error, _, _| Some(error.to_string()),
+                        );
+                    }
+                })
+                .entry("Revert Commit", None, {
+                    let short_sha = short_sha.clone();
+                    move |window, cx| {
+                        let Some(repository) =
+                            repo_for_revert.as_ref().and_then(WeakEntity::upgrade)
+                        else {
+                            return;
+                        };
+                        let workspace = workspace_for_revert.clone();
+                        let receiver = repository.update(cx, |repo, cx| repo.revert(sha, cx));
+                        let success_msg = format!("Reverted commit {short_sha}");
+                        cx.spawn(async move |cx| {
+                            receiver.await??;
+                            workspace
+                                .update(cx, |workspace, cx| {
+                                    let toast = StatusToast::new(success_msg, cx, |this, _| this);
+                                    workspace.toggle_status_toast(toast, cx);
+                                })
+                                .log_err();
+                            anyhow::Ok(())
+                        })
+                        .detach_and_prompt_err(
+                            "Failed to revert commit",
+                            window,
+                            cx,
+                            |error, _, _| Some(error.to_string()),
+                        );
+                    }
+                })
+                .entry("Interactive Rebase Onto Here…", None, move |window, cx| {
+                    let Some(repository) = repo_for_rebase.as_ref().and_then(WeakEntity::upgrade)
+                    else {
+                        return;
+                    };
+                    workspace_for_rebase
+                        .update(cx, |workspace, cx| {
+                            crate::rebase_modal::RebaseModal::open(
+                                sha,
+                                repository,
+                                workspace,
+                                window,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                })
+                .submenu("Reset Current Branch to Here", move |submenu, _, _| {
+                    let run_reset = |mode: ResetMode,
+                                     label: &'static str,
+                                     repo: Option<WeakEntity<Repository>>,
+                                     ws: WeakEntity<Workspace>,
+                                     short: String| {
+                        move |window: &mut Window, cx: &mut App| {
+                            let Some(repository) = repo.as_ref().and_then(WeakEntity::upgrade)
+                            else {
+                                return;
+                            };
+                            let ws = ws.clone();
+                            let reset_mode = match mode {
+                                ResetMode::Soft => ResetMode::Soft,
+                                ResetMode::Mixed => ResetMode::Mixed,
+                                ResetMode::Hard => ResetMode::Hard,
+                            };
+                            let receiver = repository
+                                .update(cx, |repo, cx| repo.reset(sha.to_string(), reset_mode, cx));
+                            let success_msg = format!("{label} to {short}");
+                            cx.spawn(async move |cx| {
+                                receiver.await??;
+                                ws.update(cx, |workspace, cx| {
+                                    let toast = StatusToast::new(success_msg, cx, |this, _| this);
+                                    workspace.toggle_status_toast(toast, cx);
+                                })
+                                .log_err();
+                                anyhow::Ok(())
+                            })
+                            .detach_and_prompt_err(
+                                "Failed to reset branch",
+                                window,
+                                cx,
+                                |error, _, _| Some(error.to_string()),
+                            );
+                        }
+                    };
+
+                    let repo_hard = repo_for_reset.clone();
+                    let ws_hard = workspace_for_reset.clone();
+                    let short_hard = short_sha.clone();
+
+                    submenu
+                        .entry(
+                            "Soft Reset (Keep Staged)",
+                            None,
+                            run_reset(
+                                ResetMode::Soft,
+                                "Soft reset",
+                                repo_for_reset.clone(),
+                                workspace_for_reset.clone(),
+                                short_sha.clone(),
+                            ),
+                        )
+                        .entry(
+                            "Mixed Reset (Keep Working Tree)",
+                            None,
+                            run_reset(
+                                ResetMode::Mixed,
+                                "Mixed reset",
+                                repo_for_reset.clone(),
+                                workspace_for_reset.clone(),
+                                short_sha.clone(),
+                            ),
+                        )
+                        .separator()
+                        .entry("Hard Reset (Discard All Changes)…", None, move |window, cx| {
+                            let Some(repository) =
+                                repo_hard.as_ref().and_then(WeakEntity::upgrade)
+                            else {
+                                return;
+                            };
+                            let ws = ws_hard.clone();
+                            let short = short_hard.clone();
+                            let prompt = window.prompt(
+                                PromptLevel::Warning,
+                                &format!("Hard reset current branch to {short}?"),
+                                Some(
+                                    "This will discard all uncommitted staged and working tree changes. This action cannot be undone.",
+                                ),
+                                &["Hard Reset", "Cancel"],
+                                cx,
+                            );
+                            cx.spawn(async move |cx| {
+                                let answer = prompt.await.ok();
+                                if answer != Some(0) {
+                                    return anyhow::Ok(());
+                                }
+                                let receiver = repository.update(cx, |repo, cx| {
+                                    repo.reset(sha.to_string(), ResetMode::Hard, cx)
+                                });
+                                receiver.await??;
+                                ws.update(cx, |workspace, cx| {
+                                    let toast = StatusToast::new(
+                                        format!("Hard reset to {short}"),
+                                        cx,
+                                        |this, _| this,
+                                    );
+                                    workspace.toggle_status_toast(toast, cx);
+                                })
+                                .log_err();
+                                anyhow::Ok(())
+                            })
+                            .detach_and_prompt_err(
+                                "Failed to hard reset branch",
+                                window,
+                                cx,
+                                |error, _, _| Some(error.to_string()),
+                            );
+                        })
+                })
             })
             .when(source == CommitContextMenuSource::GitPanel, |menu| {
                 menu.entry("Show in Git Graph", None, move |window, cx| {

@@ -1,7 +1,6 @@
 use collections::{BTreeMap, HashMap, HashSet};
 use gpui::SharedString;
 use linkify::LinkFinder;
-pub use pulldown_cmark::TagEnd as MarkdownTagEnd;
 use pulldown_cmark::{
     Alignment, CowStr, HeadingLevel, LinkType, MetadataBlockKind, Options, Parser,
 };
@@ -9,6 +8,74 @@ use std::{ops::Range, sync::Arc};
 use util::markdown::generate_heading_slug;
 
 use crate::{html, path_range::PathWithRange};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedHeading {
+    pub level: HeadingLevel,
+    pub source_range: Range<usize>,
+    pub text: SharedString,
+    pub slug: SharedString,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkdownTagEnd {
+    Paragraph,
+    Heading(HeadingLevel),
+    BlockQuote(Option<pulldown_cmark::BlockQuoteKind>),
+    CodeBlock,
+    HtmlBlock,
+    List(bool),
+    Item,
+    FootnoteDefinition,
+    DefinitionList,
+    DefinitionListTitle,
+    DefinitionListDefinition,
+    Table,
+    TableHead,
+    TableRow,
+    TableCell,
+    Emphasis,
+    Strong,
+    Strikethrough,
+    Superscript,
+    Subscript,
+    Highlight,
+    Details,
+    Summary,
+    Link,
+    Image,
+    MetadataBlock(MetadataBlockKind),
+}
+
+impl From<pulldown_cmark::TagEnd> for MarkdownTagEnd {
+    fn from(tag: pulldown_cmark::TagEnd) -> Self {
+        match tag {
+            pulldown_cmark::TagEnd::Paragraph => Self::Paragraph,
+            pulldown_cmark::TagEnd::Heading(level) => Self::Heading(level),
+            pulldown_cmark::TagEnd::BlockQuote(kind) => Self::BlockQuote(kind),
+            pulldown_cmark::TagEnd::CodeBlock => Self::CodeBlock,
+            pulldown_cmark::TagEnd::HtmlBlock => Self::HtmlBlock,
+            pulldown_cmark::TagEnd::List(ordered) => Self::List(ordered),
+            pulldown_cmark::TagEnd::Item => Self::Item,
+            pulldown_cmark::TagEnd::FootnoteDefinition => Self::FootnoteDefinition,
+            pulldown_cmark::TagEnd::DefinitionList => Self::DefinitionList,
+            pulldown_cmark::TagEnd::DefinitionListTitle => Self::DefinitionListTitle,
+            pulldown_cmark::TagEnd::DefinitionListDefinition => Self::DefinitionListDefinition,
+            pulldown_cmark::TagEnd::Table => Self::Table,
+            pulldown_cmark::TagEnd::TableHead => Self::TableHead,
+            pulldown_cmark::TagEnd::TableRow => Self::TableRow,
+            pulldown_cmark::TagEnd::TableCell => Self::TableCell,
+            pulldown_cmark::TagEnd::Emphasis => Self::Emphasis,
+            pulldown_cmark::TagEnd::Strong => Self::Strong,
+            pulldown_cmark::TagEnd::Strikethrough => Self::Strikethrough,
+            pulldown_cmark::TagEnd::Superscript => Self::Superscript,
+            pulldown_cmark::TagEnd::Subscript => Self::Subscript,
+            pulldown_cmark::TagEnd::Link => Self::Link,
+            pulldown_cmark::TagEnd::Image => Self::Image,
+            pulldown_cmark::TagEnd::MetadataBlock(kind) => Self::MetadataBlock(kind),
+        }
+    }
+}
 
 pub const PARSE_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES)
@@ -20,7 +87,8 @@ pub const PARSE_OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_OLD_FOOTNOTES)
     .union(Options::ENABLE_GFM)
     .union(Options::ENABLE_SUPERSCRIPT)
-    .union(Options::ENABLE_SUBSCRIPT);
+    .union(Options::ENABLE_SUBSCRIPT)
+    .union(Options::ENABLE_MATH);
 
 #[derive(Default)]
 struct ParseState {
@@ -39,10 +107,14 @@ pub(crate) struct ParsedMarkdownData {
     pub html_blocks: BTreeMap<usize, html::html_parser::ParsedHtmlBlock>,
     pub metadata_blocks: BTreeMap<usize, ParsedMetadataBlock>,
     pub heading_slugs: HashMap<SharedString, usize>,
+    pub headings: Vec<ParsedHeading>,
     pub footnote_definitions: HashMap<SharedString, usize>,
     /// Source spans of link reference definitions (`[id]: https://example.com`), which are
     /// consumed by the parser and never appear in any event range.
     pub link_definition_spans: Vec<Range<usize>>,
+    /// Source spans of stripped `<details>`/`<summary>`/`</details>` HTML tags that are
+    /// rendered structurally rather than as literal HTML text.
+    pub stripped_html_ranges: Vec<Range<usize>>,
     pub has_untagged_code_block: bool,
 }
 
@@ -80,7 +152,7 @@ impl ParseState {
                     }
                 }
             }
-            MarkdownEvent::Rule => {
+            MarkdownEvent::Rule | MarkdownEvent::DisplayMath(_) => {
                 if self.depth == 0 && !range.is_empty() {
                     self.root_block_starts.push(range.start);
                     let root_block_index = self.root_block_starts.len() - 1;
@@ -104,22 +176,23 @@ const MAX_DUPLICATE_HEADING_SLUGS: usize = 128;
 fn build_heading_slugs(
     source: &str,
     events: &[(Range<usize>, MarkdownEvent)],
-) -> HashMap<SharedString, usize> {
+) -> (HashMap<SharedString, usize>, Vec<ParsedHeading>) {
     let mut slugs = HashMap::default();
+    let mut headings = Vec::new();
     let mut slug_counts: HashMap<String, usize> = HashMap::default();
-    let mut inside_heading = false;
+    let mut current_heading: Option<(HeadingLevel, Range<usize>)> = None;
     let mut heading_text = String::new();
     let mut heading_source_start: Option<usize> = None;
 
     for (range, event) in events {
         match event {
-            MarkdownEvent::Start(MarkdownTag::Heading { .. }) => {
-                inside_heading = true;
+            MarkdownEvent::Start(MarkdownTag::Heading { level, .. }) => {
+                current_heading = Some((*level, range.clone()));
                 heading_text.clear();
                 heading_source_start = None;
             }
             MarkdownEvent::End(MarkdownTagEnd::Heading(_)) => {
-                if inside_heading {
+                if let Some((level, heading_range)) = current_heading.take() {
                     let source_offset = heading_source_start.unwrap_or(range.start);
                     let base_slug = generate_heading_slug(&heading_text);
                     let count = slug_counts.entry(base_slug.clone()).or_insert(0);
@@ -141,35 +214,50 @@ fn build_heading_slugs(
                         slug = format!("{base_slug}-{count}");
                         *count += 1;
                     }
+                    let slug_shared = SharedString::from(slug.clone());
                     if !slug.is_empty() {
-                        slugs.insert(SharedString::from(slug), source_offset);
+                        slugs.insert(slug_shared.clone(), source_offset);
                     }
-                    inside_heading = false;
+                    let display_text = heading_text.trim();
+                    if !display_text.is_empty() {
+                        headings.push(ParsedHeading {
+                            level,
+                            source_range: heading_range,
+                            text: SharedString::from(display_text.to_string()),
+                            slug: slug_shared,
+                        });
+                    }
                 }
             }
-            MarkdownEvent::Text | MarkdownEvent::Code if inside_heading => {
+            MarkdownEvent::Text | MarkdownEvent::Code if current_heading.is_some() => {
                 if heading_source_start.is_none() {
                     heading_source_start = Some(range.start);
                 }
                 heading_text.push_str(&source[range.clone()]);
             }
-            MarkdownEvent::SubstitutedCode(substituted) if inside_heading => {
+            MarkdownEvent::SubstitutedCode(substituted) if current_heading.is_some() => {
                 if heading_source_start.is_none() {
                     heading_source_start = Some(range.start);
                 }
                 heading_text.push_str(substituted);
             }
-            MarkdownEvent::SubstitutedText(substituted) if inside_heading => {
+            MarkdownEvent::SubstitutedText(substituted) if current_heading.is_some() => {
                 if heading_source_start.is_none() {
                     heading_source_start = Some(range.start);
                 }
                 heading_text.push_str(substituted);
+            }
+            MarkdownEvent::InlineMath(tex) if current_heading.is_some() => {
+                if heading_source_start.is_none() {
+                    heading_source_start = Some(range.start);
+                }
+                heading_text.push_str(tex);
             }
             _ => {}
         }
     }
 
-    slugs
+    (slugs, headings)
 }
 
 fn parse_metadata_table_rows(source: &str, source_range: Range<usize>) -> Option<Vec<MetadataRow>> {
@@ -232,6 +320,174 @@ fn is_br_tag(html: &str) -> bool {
         .is_some_and(|name| name.eq_ignore_ascii_case("br"))
 }
 
+struct ParsedDetailsOpenBlock {
+    open: bool,
+    open_tag_range: Range<usize>,
+    summary: Option<(Range<usize>, Range<usize>, Range<usize>)>,
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    let needle_bytes = needle.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .position(|window| window.eq_ignore_ascii_case(needle_bytes))
+}
+
+fn parse_summary_span(block_source: &str, base_offset: usize) -> Option<(Range<usize>, Range<usize>, Range<usize>)> {
+    let summary_open_start = find_ascii_case_insensitive(block_source, "<summary")?;
+    let after_name = block_source.as_bytes().get(summary_open_start + "<summary".len()).copied()?;
+    if !matches!(after_name, b'>' | b' ' | b'\t' | b'\n' | b'\r') {
+        return None;
+    }
+    let open_end_rel = block_source[summary_open_start..].find('>')?;
+    let content_start = summary_open_start + open_end_rel + 1;
+    let close_rel = find_ascii_case_insensitive(&block_source[content_start..], "</summary>")?;
+    let content_end = content_start + close_rel;
+    let close_end = content_end + "</summary>".len();
+    Some((
+        base_offset + summary_open_start..base_offset + content_start,
+        base_offset + content_start..base_offset + content_end,
+        base_offset + content_end..base_offset + close_end,
+    ))
+}
+
+fn parse_details_open_block(
+    block_source: &str,
+    base_offset: usize,
+) -> Option<ParsedDetailsOpenBlock> {
+    let leading_ws = block_source.len() - block_source.trim_start().len();
+    let trimmed = &block_source[leading_ws..];
+    if trimmed.len() < "<details>".len()
+        || !trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"<details")
+    {
+        return None;
+    }
+    let after_name = trimmed.as_bytes().get(8).copied()?;
+    if !matches!(after_name, b'>' | b' ' | b'\t' | b'\n' | b'\r') {
+        return None;
+    }
+    // Single-block `<details>...</details>` is handled by html_parser.
+    if find_ascii_case_insensitive(trimmed, "</details>").is_some() {
+        return None;
+    }
+    let open_end_rel = trimmed.find('>')?;
+    let open_tag_inner = &trimmed[8..open_end_rel];
+    let open = open_tag_inner
+        .split_ascii_whitespace()
+        .any(|token| {
+            let attr = token.split('=').next().unwrap_or("");
+            attr.eq_ignore_ascii_case("open")
+        });
+    let open_tag_start = base_offset + leading_ws;
+    let open_tag_end = open_tag_start + open_end_rel + 1;
+    let after_open = &trimmed[open_end_rel + 1..];
+    let summary = parse_summary_span(after_open, open_tag_end);
+    Some(ParsedDetailsOpenBlock {
+        open,
+        open_tag_range: open_tag_start..open_tag_end,
+        summary,
+    })
+}
+
+fn is_standalone_summary_block(
+    block_source: &str,
+    base_offset: usize,
+) -> Option<(Range<usize>, Range<usize>, Range<usize>)> {
+    let trimmed = block_source.trim();
+    if trimmed.len() < "<summary></summary>".len() {
+        return None;
+    }
+    if !trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"<summary")
+        || !trimmed.as_bytes()[trimmed.len() - 10..].eq_ignore_ascii_case(b"</summary>")
+    {
+        return None;
+    }
+    parse_summary_span(block_source, base_offset)
+}
+
+fn is_details_close_block(block_source: &str) -> bool {
+    let trimmed = block_source.trim();
+    trimmed.eq_ignore_ascii_case("</details>")
+}
+
+fn push_text_with_highlights(
+    state: &mut ParseState,
+    source: &str,
+    range: Range<usize>,
+    parsed: &str,
+    enable_highlights: bool,
+) {
+    let is_exact = parsed == &source[range.clone()];
+    if !enable_highlights || !is_exact || !parsed.contains("==") {
+        if is_exact {
+            state.push_event(range, MarkdownEvent::Text);
+        } else {
+            state.push_event(range, MarkdownEvent::SubstitutedText(parsed.to_owned()));
+        }
+        return;
+    }
+
+    let bytes = parsed.as_bytes();
+    let len = bytes.len();
+    let mut cursor = 0usize;
+    let mut index = 0usize;
+
+    while index + 1 < len {
+        let is_open = bytes[index] == b'='
+            && bytes[index + 1] == b'='
+            && (index == 0 || (bytes[index - 1] != b'=' && bytes[index - 1] != b'\\'))
+            && index + 2 < len
+            && bytes[index + 2] != b'='
+            && !bytes[index + 2].is_ascii_whitespace();
+
+        if !is_open {
+            index += 1;
+            continue;
+        }
+
+        let content_start = index + 2;
+        let mut search = content_start;
+        let mut closing = None;
+        while search + 1 < len {
+            if bytes[search] == b'='
+                && bytes[search + 1] == b'='
+                && search > content_start
+                && bytes[search - 1] != b'\\'
+                && bytes[search - 1] != b'='
+                && !bytes[search - 1].is_ascii_whitespace()
+                && (search + 2 >= len || bytes[search + 2] != b'=')
+            {
+                closing = Some(search);
+                break;
+            }
+            search += 1;
+        }
+
+        if let Some(content_end) = closing {
+            if index > cursor {
+                state.push_event(range.start + cursor..range.start + index, MarkdownEvent::Text);
+            }
+            let full_range = range.start + index..range.start + content_end + 2;
+            let inner_range = range.start + content_start..range.start + content_end;
+            state.push_event(full_range.clone(), MarkdownEvent::Start(MarkdownTag::Highlight));
+            state.push_event(inner_range, MarkdownEvent::Text);
+            state.push_event(full_range, MarkdownEvent::End(MarkdownTagEnd::Highlight));
+            cursor = content_end + 2;
+            index = cursor;
+        } else {
+            index += 2;
+        }
+    }
+
+    if cursor < len {
+        state.push_event(range.start + cursor..range.end, MarkdownEvent::Text);
+    }
+}
+
 fn yaml_frontmatter_candidate(text: &str) -> Option<&str> {
     let after_fence = text.strip_prefix("---")?;
     let opening_whitespace_length = after_fence
@@ -285,6 +541,8 @@ pub(crate) fn parse_markdown_with_options(
     let mut has_untagged_code_block = false;
     let mut html_blocks = BTreeMap::default();
     let mut metadata_blocks = BTreeMap::default();
+    let mut stripped_html_ranges = Vec::new();
+    let mut open_details_count = 0usize;
     let mut within_link = false;
     let mut within_code_block = false;
     let mut within_metadata = false;
@@ -340,6 +598,93 @@ pub(crate) fn parse_markdown_with_options(
         match pulldown_event {
             pulldown_cmark::Event::Start(tag) => {
                 if let pulldown_cmark::Tag::HtmlBlock = &tag {
+                    if parse_html {
+                        let block_source = &text[range.clone()];
+                        if let Some(details) = parse_details_open_block(block_source, range.start) {
+                            stripped_html_ranges.push(details.open_tag_range);
+                            state.push_event(
+                                range.clone(),
+                                MarkdownEvent::Start(MarkdownTag::Details { open: details.open }),
+                            );
+                            if let Some((open_sum, inner_sum, close_sum)) = details.summary {
+                                let full_sum = open_sum.start..close_sum.end;
+                                stripped_html_ranges.push(open_sum);
+                                stripped_html_ranges.push(close_sum);
+                                state.push_event(
+                                    full_sum.clone(),
+                                    MarkdownEvent::Start(MarkdownTag::Summary),
+                                );
+                                if !inner_sum.is_empty() {
+                                    state.push_event(inner_sum, MarkdownEvent::Text);
+                                }
+                                state.push_event(
+                                    full_sum,
+                                    MarkdownEvent::End(MarkdownTagEnd::Summary),
+                                );
+                            }
+                            open_details_count += 1;
+                            while let Some((event, _)) = parser.next() {
+                                if matches!(
+                                    event,
+                                    pulldown_cmark::Event::End(pulldown_cmark::TagEnd::HtmlBlock)
+                                ) {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
+                        if open_details_count > 0 {
+                            if let Some((open_sum, inner_sum, close_sum)) =
+                                is_standalone_summary_block(block_source, range.start)
+                            {
+                                let full_sum = open_sum.start..close_sum.end;
+                                stripped_html_ranges.push(open_sum);
+                                stripped_html_ranges.push(close_sum);
+                                state.push_event(
+                                    full_sum.clone(),
+                                    MarkdownEvent::Start(MarkdownTag::Summary),
+                                );
+                                if !inner_sum.is_empty() {
+                                    state.push_event(inner_sum, MarkdownEvent::Text);
+                                }
+                                state.push_event(
+                                    full_sum,
+                                    MarkdownEvent::End(MarkdownTagEnd::Summary),
+                                );
+                                while let Some((event, _)) = parser.next() {
+                                    if matches!(
+                                        event,
+                                        pulldown_cmark::Event::End(
+                                            pulldown_cmark::TagEnd::HtmlBlock
+                                        )
+                                    ) {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                            if is_details_close_block(block_source) {
+                                stripped_html_ranges.push(range.clone());
+                                open_details_count -= 1;
+                                state.push_event(
+                                    range.clone(),
+                                    MarkdownEvent::End(MarkdownTagEnd::Details),
+                                );
+                                while let Some((event, _)) = parser.next() {
+                                    if matches!(
+                                        event,
+                                        pulldown_cmark::Event::End(
+                                            pulldown_cmark::TagEnd::HtmlBlock
+                                        )
+                                    ) {
+                                        break;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
+                    }
+
                     state.push_event(range.clone(), MarkdownEvent::Start(MarkdownTag::HtmlBlock));
 
                     if parse_html {
@@ -403,13 +748,33 @@ pub(crate) fn parse_markdown_with_options(
                     pulldown_cmark::Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(
                         ref info,
                     )) => {
-                        within_code_block = true;
                         let code_block_source = &text[range.clone()];
                         let content_range = extract_code_block_content_range(code_block_source);
                         let is_fenced_closed = content_range.end < code_block_source.len();
                         let content_range =
                             content_range.start + range.start..content_range.end + range.start;
 
+                        let trimmed_info = info.trim();
+                        if trimmed_info.eq_ignore_ascii_case("math")
+                            || trimmed_info.eq_ignore_ascii_case("latex")
+                        {
+                            let math_source = text[content_range].trim().to_string();
+                            while let Some((inner_event, _)) = parser.next() {
+                                if matches!(
+                                    inner_event,
+                                    pulldown_cmark::Event::End(pulldown_cmark::TagEnd::CodeBlock)
+                                ) {
+                                    break;
+                                }
+                            }
+                            state.push_event(
+                                range,
+                                MarkdownEvent::DisplayMath(SharedString::from(math_source)),
+                            );
+                            continue;
+                        }
+
+                        within_code_block = true;
                         // Valid to use bytes since multi-byte UTF-8 doesn't use ASCII chars.
                         let line_count = text[content_range.clone()]
                             .bytes()
@@ -422,7 +787,7 @@ pub(crate) fn parse_markdown_with_options(
                             is_fenced_closed,
                         };
 
-                        let info = info.trim();
+                        let info = trimmed_info;
                         let kind = if info.is_empty() {
                             has_untagged_code_block = true;
                             CodeBlockKind::Fenced
@@ -533,7 +898,7 @@ pub(crate) fn parse_markdown_with_options(
                 } else if let pulldown_cmark::TagEnd::Table = tag {
                     within_table = false;
                 }
-                state.push_event(range, MarkdownEvent::End(tag));
+                state.push_event(range, MarkdownEvent::End(tag.into()));
             }
             pulldown_cmark::Event::Text(parsed) => {
                 fn event_for(
@@ -626,8 +991,13 @@ pub(crate) fn parse_markdown_with_options(
                             .is_some_and(|range| range.merged_range.end <= link_start_in_merged)
                         {
                             let range = ranges.next().unwrap();
-                            let (range, event) = event_for(text, range.source_range, &range.parsed);
-                            state.push_event(range, event);
+                            push_text_with_highlights(
+                                &mut state,
+                                text,
+                                range.source_range,
+                                &range.parsed,
+                                true,
+                            );
                         }
 
                         let Some(range) = ranges.peek_mut() else {
@@ -636,12 +1006,13 @@ pub(crate) fn parse_markdown_with_options(
                         let prefix_len = link_start_in_merged - range.merged_range.start;
                         if prefix_len > 0 {
                             let (head, tail) = range.parsed.split_at(prefix_len);
-                            let (event_range, event) = event_for(
+                            push_text_with_highlights(
+                                &mut state,
                                 text,
                                 range.source_range.start..range.source_range.start + prefix_len,
                                 head,
+                                true,
                             );
-                            state.push_event(event_range, event);
                             range.parsed = CowStr::Boxed(tail.into());
                             range.merged_range.start += prefix_len;
                             range.source_range.start += prefix_len;
@@ -693,9 +1064,15 @@ pub(crate) fn parse_markdown_with_options(
                     }
                 }
 
+                let enable_highlights = !within_link && !within_code_block;
                 for range in ranges {
-                    let (range, event) = event_for(text, range.source_range, &range.parsed);
-                    state.push_event(range, event);
+                    push_text_with_highlights(
+                        &mut state,
+                        text,
+                        range.source_range,
+                        &range.parsed,
+                        enable_highlights,
+                    );
                 }
             }
             pulldown_cmark::Event::Code(parsed) => {
@@ -728,14 +1105,27 @@ pub(crate) fn parse_markdown_with_options(
             pulldown_cmark::Event::TaskListMarker(checked) => {
                 state.push_event(range, MarkdownEvent::TaskListMarker(checked))
             }
-            pulldown_cmark::Event::InlineMath(_) | pulldown_cmark::Event::DisplayMath(_) => {}
+            pulldown_cmark::Event::InlineMath(tex) => state.push_event(
+                range,
+                MarkdownEvent::InlineMath(SharedString::from(tex.into_string())),
+            ),
+            pulldown_cmark::Event::DisplayMath(tex) => state.push_event(
+                range,
+                MarkdownEvent::DisplayMath(SharedString::from(tex.into_string())),
+            ),
         }
     }
 
-    let heading_slugs = if parse_heading_slugs {
+    let eof = text.len();
+    while open_details_count > 0 {
+        open_details_count -= 1;
+        state.push_event(eof..eof, MarkdownEvent::End(MarkdownTagEnd::Details));
+    }
+
+    let (heading_slugs, headings) = if parse_heading_slugs {
         build_heading_slugs(text, &state.events)
     } else {
-        HashMap::default()
+        (HashMap::default(), Vec::new())
     };
     let footnote_definitions = build_footnote_definitions(&state.events);
 
@@ -747,8 +1137,10 @@ pub(crate) fn parse_markdown_with_options(
         html_blocks,
         metadata_blocks,
         heading_slugs,
+        headings,
         footnote_definitions,
         link_definition_spans,
+        stripped_html_ranges,
         has_untagged_code_block,
     }
 }
@@ -851,6 +1243,10 @@ pub enum MarkdownEvent {
     Rule,
     /// A task list marker, rendered as a checkbox in HTML. Contains a true when it is checked.
     TaskListMarker(bool),
+    /// An inline LaTeX math expression (`$...$`).
+    InlineMath(SharedString),
+    /// A block / display LaTeX math expression (`$$...$$` or fenced `math`/`latex` block).
+    DisplayMath(SharedString),
     /// Start of a root-level block (a top-level structural element like a paragraph, heading, list, etc.).
     RootStart,
     /// End of a root-level block. Contains the root block index.
@@ -914,6 +1310,14 @@ pub enum MarkdownTag {
     Strikethrough,
     Superscript,
     Subscript,
+    Highlight,
+
+    /// A collapsible `<details>` block.
+    Details {
+        open: bool,
+    },
+    /// The `<summary>` heading of a `<details>` block.
+    Summary,
 
     /// A link.
     Link {
@@ -1042,8 +1446,7 @@ mod tests {
     use super::*;
 
     const CONDITIONAL_OPTIONS: Options = Options::ENABLE_YAML_STYLE_METADATA_BLOCKS;
-    const UNWANTED_OPTIONS: Options = Options::ENABLE_MATH
-        .union(Options::ENABLE_DEFINITION_LIST)
+    const UNWANTED_OPTIONS: Options = Options::ENABLE_DEFINITION_LIST
         .union(Options::ENABLE_WIKILINKS);
 
     #[test]

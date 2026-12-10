@@ -648,6 +648,8 @@ pub enum ResetMode {
     /// Reset the branch pointer and index, leave worktree unchanged (this makes it look as though things that were
     /// committed are now unstaged).
     Mixed,
+    /// Reset the branch pointer, index, and working tree, discarding all uncommitted changes.
+    Hard,
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -751,9 +753,80 @@ impl LogSource {
     }
 }
 
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SearchCommitArgs {
     pub query: SharedString,
     pub case_sensitive: bool,
+    pub author: Option<SharedString>,
+    pub after: Option<SharedString>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConflictStages {
+    pub ancestor: Option<String>,
+    pub ours: Option<String>,
+    pub theirs: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitOperationKind {
+    Merge,
+    Rebase {
+        current_step: Option<usize>,
+        total_steps: Option<usize>,
+        head_name: Option<SharedString>,
+    },
+    CherryPick,
+    Revert,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebaseAction {
+    Pick,
+    Reword,
+    Edit,
+    Squash,
+    Fixup,
+    Drop,
+}
+
+impl RebaseAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Reword => "reword",
+            Self::Edit => "edit",
+            Self::Squash => "squash",
+            Self::Fixup => "fixup",
+            Self::Drop => "drop",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Pick => Self::Reword,
+            Self::Reword => Self::Edit,
+            Self::Edit => Self::Squash,
+            Self::Squash => Self::Fixup,
+            Self::Fixup => Self::Drop,
+            Self::Drop => Self::Pick,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebasePlanEntry {
+    pub sha: Oid,
+    pub summary: SharedString,
+    pub author: SharedString,
+    pub is_pushed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseStep {
+    pub action: RebaseAction,
+    pub sha: Oid,
+    pub new_message: Option<SharedString>,
 }
 
 pub fn commit_hash_search_query(query: &str) -> Option<&str> {
@@ -914,6 +987,56 @@ pub trait GitRepository: Send + Sync {
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>>;
 
+    fn cherry_pick(
+        &self,
+        commit: Oid,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    fn revert(
+        &self,
+        commit: Oid,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
+        async move {
+            let unix = path.as_unix_str();
+            let revisions = vec![
+                format!(":1:{unix}"),
+                format!(":2:{unix}"),
+                format!(":3:{unix}"),
+            ];
+            let blobs = self.load_revisions(revisions).await?;
+            let decode = |blob: Option<Vec<u8>>| {
+                blob.map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            };
+            let mut iter = blobs.into_iter();
+            Ok(ConflictStages {
+                ancestor: decode(iter.next().flatten()),
+                ours: decode(iter.next().flatten()),
+                theirs: decode(iter.next().flatten()),
+            })
+        }
+        .boxed()
+    }
+
+    fn active_operation(&self) -> BoxFuture<'_, Result<Option<GitOperationKind>>>;
+
+    fn load_rebase_plan(&self, onto: String) -> BoxFuture<'_, Result<Vec<RebasePlanEntry>>>;
+
+    fn start_interactive_rebase(
+        &self,
+        onto: String,
+        steps: Vec<RebaseStep>,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>>;
+
+    fn rebase_continue(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
+    fn rebase_skip(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
+    fn rebase_abort(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
+    fn merge_abort(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>>;
+
     /// Restores `paths` in the working tree.
     ///
     /// With `Some(commit)`, both the index and the working tree are reset to the
@@ -927,6 +1050,14 @@ pub trait GitRepository: Send + Sync {
     ) -> BoxFuture<'_, Result<()>>;
 
     fn show(&self, commit: String) -> BoxFuture<'_, Result<CommitDetails>>;
+
+    fn load_file_history(
+        &self,
+        _path: RepoPath,
+        _limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<CommitDetails>>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 
     fn load_commit(
         &self,
@@ -1444,6 +1575,60 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn load_file_history(
+        &self,
+        path: RepoPath,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<CommitDetails>>> {
+        let git = self.git_binary();
+        self.executor
+            .spawn(async move {
+                let limit_arg = format!("-n{}", limit.max(1));
+                let output = git
+                    .build_command(&[
+                        "log",
+                        &limit_arg,
+                        "--follow",
+                        "--format=%H%x1f%s%x1f%at%x1f%ae%x1f%an%x1e",
+                        "--",
+                        path.as_unix_str(),
+                    ])
+                    .output()
+                    .await?;
+                if !output.status.success() {
+                    return Ok(Vec::new());
+                }
+                let text = String::from_utf8_lossy(&output.stdout);
+                let mut commits = Vec::new();
+                for record in text.split('\x1e') {
+                    let record = record.trim_matches(['\r', '\n']);
+                    if record.is_empty() {
+                        continue;
+                    }
+                    let mut fields = record.split('\x1f');
+                    let (Some(sha), Some(message), Some(ts), Some(email), Some(author)) = (
+                        fields.next(),
+                        fields.next(),
+                        fields.next(),
+                        fields.next(),
+                        fields.next(),
+                    ) else {
+                        continue;
+                    };
+                    let commit_timestamp = ts.trim().parse::<i64>().unwrap_or(0);
+                    commits.push(CommitDetails {
+                        sha: sha.trim().to_string().into(),
+                        message: message.to_string().into(),
+                        commit_timestamp,
+                        author_email: email.to_string().into(),
+                        author_name: author.to_string().into(),
+                    });
+                }
+                Ok(commits)
+            })
+            .boxed()
+    }
+
     fn load_commit(
         &self,
         commit: String,
@@ -1571,6 +1756,7 @@ impl GitRepository for RealGitRepository {
             let mode_flag = match mode {
                 ResetMode::Mixed => "--mixed",
                 ResetMode::Soft => "--soft",
+                ResetMode::Hard => "--hard",
             };
 
             let output = git
@@ -1581,6 +1767,309 @@ impl GitRepository for RealGitRepository {
             anyhow::ensure!(
                 output.status.success(),
                 "Failed to reset:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn cherry_pick(
+        &self,
+        commit: Oid,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let sha = commit.to_string();
+            let output = git
+                .build_command(&["cherry-pick", &sha])
+                .envs(env.iter())
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to cherry-pick {}:\n{}",
+                commit.display_short(),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn revert(
+        &self,
+        commit: Oid,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let sha = commit.to_string();
+            let output = git
+                .build_command(&["revert", "--no-edit", &sha])
+                .envs(env.iter())
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to revert {}:\n{}",
+                commit.display_short(),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn active_operation(&self) -> BoxFuture<'_, Result<Option<GitOperationKind>>> {
+        let git_dir = self.git_dir.clone();
+        self.executor
+            .spawn(async move {
+                let read_usize = |path: PathBuf| -> Option<usize> {
+                    std::fs::read_to_string(path)
+                        .ok()
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                };
+                let read_head_name = |path: PathBuf| -> Option<SharedString> {
+                    std::fs::read_to_string(path).ok().and_then(|value| {
+                        let trimmed = value.trim();
+                        let short = trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed);
+                        (!short.is_empty()).then(|| SharedString::from(short.to_string()))
+                    })
+                };
+
+                let rebase_merge = git_dir.join("rebase-merge");
+                if rebase_merge.is_dir() {
+                    return Ok(Some(GitOperationKind::Rebase {
+                        current_step: read_usize(rebase_merge.join("msgnum")),
+                        total_steps: read_usize(rebase_merge.join("end")),
+                        head_name: read_head_name(rebase_merge.join("head-name")),
+                    }));
+                }
+
+                let rebase_apply = git_dir.join("rebase-apply");
+                if rebase_apply.is_dir() {
+                    return Ok(Some(GitOperationKind::Rebase {
+                        current_step: read_usize(rebase_apply.join("next")),
+                        total_steps: read_usize(rebase_apply.join("last")),
+                        head_name: read_head_name(rebase_apply.join("head-name")),
+                    }));
+                }
+
+                if git_dir.join("MERGE_HEAD").is_file() {
+                    return Ok(Some(GitOperationKind::Merge));
+                }
+                if git_dir.join("CHERRY_PICK_HEAD").is_file() {
+                    return Ok(Some(GitOperationKind::CherryPick));
+                }
+                if git_dir.join("REVERT_HEAD").is_file() {
+                    return Ok(Some(GitOperationKind::Revert));
+                }
+
+                Ok(None)
+            })
+            .boxed()
+    }
+
+    fn load_rebase_plan(&self, onto: String) -> BoxFuture<'_, Result<Vec<RebasePlanEntry>>> {
+        let git = self.git_binary();
+        async move {
+            let range = format!("{onto}..HEAD");
+            let output = git
+                .build_command(&[
+                    "log",
+                    "--reverse",
+                    "--no-merges",
+                    "--format=%H%x00%an%x00%s",
+                    &range,
+                ])
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to load rebase plan for {range}:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+
+            let unpushed_output = git
+                .build_command(&["rev-list", "@{upstream}..HEAD"])
+                .output()
+                .await
+                .ok();
+            let unpushed_shas: Option<HashSet<String>> = unpushed_output
+                .filter(|out| out.status.success())
+                .map(|out| {
+                    String::from_utf8_lossy(&out.stdout)
+                        .lines()
+                        .map(|line| line.trim().to_string())
+                        .collect()
+                });
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let mut entries = Vec::new();
+            for line in stdout.lines() {
+                let mut parts = line.splitn(3, '\0');
+                let Some(sha_str) = parts.next() else {
+                    continue;
+                };
+                let Ok(sha) = Oid::from_str(sha_str.trim()) else {
+                    continue;
+                };
+                let author = parts.next().unwrap_or_default().to_string();
+                let summary = parts.next().unwrap_or_default().to_string();
+                let is_pushed = unpushed_shas
+                    .as_ref()
+                    .is_some_and(|unpushed| !unpushed.contains(sha_str.trim()));
+                entries.push(RebasePlanEntry {
+                    sha,
+                    summary: SharedString::from(summary),
+                    author: SharedString::from(author),
+                    is_pushed,
+                });
+            }
+
+            Ok(entries)
+        }
+        .boxed()
+    }
+
+    fn start_interactive_rebase(
+        &self,
+        onto: String,
+        steps: Vec<RebaseStep>,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        let git_dir = self.git_dir.clone();
+        async move {
+            let git = git?;
+            let todo_path = git_dir.join("zed-rebase-todo");
+            let mut todo_lines = Vec::new();
+
+            for (index, step) in steps.iter().enumerate() {
+                let sha = step.sha.to_string();
+                match step.action {
+                    RebaseAction::Pick => todo_lines.push(format!("pick {sha}")),
+                    RebaseAction::Edit => todo_lines.push(format!("edit {sha}")),
+                    RebaseAction::Squash => todo_lines.push(format!("squash {sha}")),
+                    RebaseAction::Fixup => todo_lines.push(format!("fixup {sha}")),
+                    RebaseAction::Drop => todo_lines.push(format!("drop {sha}")),
+                    RebaseAction::Reword => {
+                        todo_lines.push(format!("pick {sha}"));
+                        if let Some(new_message) = step
+                            .new_message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|message| !message.is_empty())
+                        {
+                            let msg_path = git_dir.join(format!("zed-reword-{index}.txt"));
+                            std::fs::write(&msg_path, new_message)?;
+                            let escaped_path =
+                                msg_path.to_string_lossy().replace('\'', "'\\''");
+                            todo_lines.push(format!(
+                                "exec git commit --amend -F '{escaped_path}'"
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let todo_contents = format!("{}\n", todo_lines.join("\n"));
+            std::fs::write(&todo_path, todo_contents)?;
+
+            let output = git
+                .build_command(&["-c", "core.editor=true", "rebase", "-i", &onto])
+                .envs(env.iter())
+                .env("ZED_REBASE_TODO", &todo_path)
+                .env("GIT_SEQUENCE_EDITOR", r#"sh -c 'cp "$ZED_REBASE_TODO" "$1"' sh"#)
+                .env("GIT_EDITOR", "true")
+                .output()
+                .await?;
+
+            let _ = std::fs::remove_file(&todo_path);
+            anyhow::ensure!(
+                output.status.success(),
+                "Interactive rebase stopped or failed:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn rebase_continue(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let output = git
+                .build_command(&["-c", "core.editor=true", "rebase", "--continue"])
+                .envs(env.iter())
+                .env("GIT_EDITOR", "true")
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to continue rebase:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn rebase_skip(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let output = git
+                .build_command(&["rebase", "--skip"])
+                .envs(env.iter())
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to skip rebase commit:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn rebase_abort(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let output = git
+                .build_command(&["rebase", "--abort"])
+                .envs(env.iter())
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to abort rebase:\n{}",
+                String::from_utf8_lossy(&output.stderr),
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn merge_abort(&self, env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let output = git
+                .build_command(&["merge", "--abort"])
+                .envs(env.iter())
+                .output()
+                .await?;
+            anyhow::ensure!(
+                output.status.success(),
+                "Failed to abort merge:\n{}",
                 String::from_utf8_lossy(&output.stderr),
             );
             Ok(())
@@ -3413,10 +3902,25 @@ impl GitRepository for RealGitRepository {
         async move {
             let log_source_args = log_source.get_args();
             let mut args = vec!["log", SEARCH_COMMIT_FORMAT];
-            let hash_query = commit_hash_search_query(search_args.query.as_str())
+            let has_text_query = !search_args.query.trim().is_empty();
+            let hash_query = has_text_query
+                .then(|| commit_hash_search_query(search_args.query.as_str()))
+                .flatten()
                 .map(|query| query.to_ascii_lowercase());
+            let author_arg = search_args
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|author| !author.is_empty())
+                .map(|author| format!("--author={author}"));
+            let after_arg = search_args
+                .after
+                .as_deref()
+                .map(str::trim)
+                .filter(|after| !after.is_empty())
+                .map(|after| format!("--after={after}"));
 
-            if hash_query.is_none() {
+            if has_text_query && hash_query.is_none() {
                 args.push("--fixed-strings");
 
                 if !search_args.case_sensitive {
@@ -3425,6 +3929,15 @@ impl GitRepository for RealGitRepository {
 
                 args.push("--grep");
                 args.push(search_args.query.as_str());
+            } else if !search_args.case_sensitive && author_arg.is_some() {
+                args.push("--regexp-ignore-case");
+            }
+
+            if let Some(ref author_arg) = author_arg {
+                args.push(author_arg.as_str());
+            }
+            if let Some(ref after_arg) = after_arg {
+                args.push(after_arg.as_str());
             }
 
             args.extend(log_source_args.iter().map(|arg| arg.as_ref()));

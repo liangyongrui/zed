@@ -1,5 +1,6 @@
 mod image_info;
 mod image_viewer_settings;
+pub mod pdf_view;
 
 use std::{path::Path, sync::Arc};
 
@@ -327,9 +328,22 @@ impl ImageView {
     fn handle_mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.button == MouseButton::Left && event.click_count == 2 {
+            if let Some((bounds, image_size)) = self.container_bounds.zip(self.image_size) {
+                let fit_zoom = Self::compute_fit_to_view_zoom(bounds, image_size);
+                if (self.zoom_level - fit_zoom).abs() < 0.02 {
+                    self.zoom_to_actual_size(&ZoomToActualSize, window, cx);
+                } else {
+                    self.fit_to_view(&FitToView, window, cx);
+                }
+            } else {
+                self.reset_zoom(&ResetZoom, window, cx);
+            }
+            return;
+        }
         if event.button == MouseButton::Left || event.button == MouseButton::Middle {
             self.last_mouse_position = Some(event.position);
             cx.notify();
@@ -1119,6 +1133,7 @@ impl ToolbarItemView for ImageViewToolbarControls {
 pub fn init(cx: &mut App) {
     workspace::register_project_item::<ImageView>(cx);
     workspace::register_serializable_item::<ImageView>(cx);
+    workspace::register_project_item::<pdf_view::PdfView>(cx);
 }
 
 #[cfg(test)]

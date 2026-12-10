@@ -22,8 +22,18 @@ pub(crate) enum ParsedHtmlElement {
     List(ParsedHtmlList),
     Table(ParsedHtmlTable),
     BlockQuote(ParsedHtmlBlockQuote),
+    Details(ParsedHtmlDetails),
     Paragraph(ParsedHtmlParagraph),
     Image(HtmlImage),
+}
+
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq))]
+pub(crate) struct ParsedHtmlDetails {
+    pub source_range: Range<usize>,
+    pub open: bool,
+    pub summary: Option<HtmlParagraph>,
+    pub children: Vec<ParsedHtmlElement>,
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +50,7 @@ impl ParsedHtmlElement {
             Self::List(list) => list.source_range.clone(),
             Self::Table(table) => table.source_range.clone(),
             Self::BlockQuote(block_quote) => block_quote.source_range.clone(),
+            Self::Details(details) => details.source_range.clone(),
             Self::Paragraph(paragraph) => match paragraph.contents.first()? {
                 HtmlParagraphChunk::Text(text) => text.source_range.clone(),
                 HtmlParagraphChunk::Image(image) => image.source_range.clone(),
@@ -140,6 +151,7 @@ pub(crate) struct HtmlHighlightStyle {
     pub weight: FontWeight,
     pub link: bool,
     pub oblique: bool,
+    pub highlight: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +338,43 @@ fn parse_html_node(
                 if let Some(blockquote) = extract_html_blockquote(node, source_range) {
                     elements.push(ParsedHtmlElement::BlockQuote(blockquote));
                 }
+            } else if name.local == local_name!("details") {
+                let open = attrs
+                    .borrow()
+                    .iter()
+                    .any(|attr| attr.name.local == local_name!("open"));
+                let mut summary = None;
+                let mut details_children = Vec::new();
+                for child in node.children.borrow().iter() {
+                    let is_summary = matches!(
+                        &child.data,
+                        NodeData::Element { name, .. } if name.local == local_name!("summary")
+                    );
+                    if is_summary && summary.is_none() {
+                        let mut paragraph = HtmlParagraph::new();
+                        consume_paragraph(
+                            source_range.clone(),
+                            child,
+                            &mut paragraph,
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                        );
+                        summary = Some(paragraph);
+                    } else {
+                        parse_html_node(
+                            source_range.clone(),
+                            child,
+                            &mut details_children,
+                            context,
+                        );
+                    }
+                }
+                elements.push(ParsedHtmlElement::Details(ParsedHtmlDetails {
+                    source_range,
+                    open,
+                    summary,
+                    children: details_children,
+                }));
             } else if name.local == local_name!("table") {
                 if let Some(table) = extract_html_table(node, source_range) {
                     elements.push(ParsedHtmlElement::Table(table));
@@ -421,6 +470,12 @@ fn parse_paragraph(
             } else if name.local == local_name!("ins") {
                 highlights.push(HtmlHighlightStyle {
                     underline: true,
+                    ..Default::default()
+                });
+                consume_paragraph(source_range, node, paragraph, highlights, links);
+            } else if name.local == local_name!("mark") {
+                highlights.push(HtmlHighlightStyle {
+                    highlight: true,
                     ..Default::default()
                 });
                 consume_paragraph(source_range, node, paragraph, highlights, links);

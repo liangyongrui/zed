@@ -78,7 +78,7 @@ actions!(
     ]
 );
 
-fn split_glob_patterns(text: &str) -> Vec<&str> {
+pub(crate) fn split_glob_patterns(text: &str) -> Vec<&str> {
     let mut patterns = Vec::new();
     let mut pattern_start = 0;
     let mut brace_depth: usize = 0;
@@ -217,6 +217,31 @@ pub fn init(cx: &mut App) {
                 cx.propagate();
                 return;
             }
+            if let Some(search_panel) = workspace.panel::<crate::SearchPanel>(cx) {
+                let search_panel_focused = search_panel
+                    .read(cx)
+                    .focus_handle(cx)
+                    .contains_focused(window, cx);
+                let initial_query = if action.query.is_none() && !search_panel_focused {
+                    workspace.active_item(cx).and_then(|item| {
+                        let editor = item
+                            .to_searchable_item_handle(cx)
+                            .and_then(|item| item.to_any_view().downcast::<SplittableEditor>().ok())
+                            .map(|split| split.read(cx).focused_editor().clone())
+                            .or_else(|| item.act_as::<Editor>(cx))?;
+                        let suggestion = editor.query_suggestion(None, window, cx);
+                        (!suggestion.is_empty()).then_some(suggestion)
+                    })
+                } else {
+                    None
+                };
+                workspace.focus_panel::<crate::SearchPanel>(window, cx);
+                search_panel.update(cx, |panel, cx| {
+                    panel.deploy_from_action(action, initial_query, window, cx);
+                });
+                cx.notify();
+                return;
+            }
             ProjectSearchView::deploy_search(workspace, action, window, cx);
             cx.notify();
         });
@@ -230,6 +255,14 @@ pub fn init(cx: &mut App) {
         });
         workspace.register_action(
             move |workspace, action: &zed_actions::search::NewSearchInDirectory, window, cx| {
+                if let Some(search_panel) = workspace.panel::<crate::SearchPanel>(cx) {
+                    workspace.focus_panel::<crate::SearchPanel>(window, cx);
+                    search_panel.update(cx, |panel, cx| {
+                        panel.deploy_in_directory(action.directory.clone(), window, cx);
+                    });
+                    cx.notify();
+                    return;
+                }
                 ProjectSearchView::new_search_with_filter(
                     workspace,
                     action.directory.clone(),
@@ -1742,6 +1775,46 @@ impl ProjectSearchView {
                 .update(cx, |editor, cx| editor.set_text(filter_str, window, cx));
             search.filters_enabled = true;
             search.focus_query_editor(window, cx)
+        });
+    }
+
+    pub(crate) fn open_with_state(
+        workspace: &mut Workspace,
+        query: String,
+        replacement: String,
+        include: String,
+        exclude: String,
+        options: SearchOptions,
+        show_replace: bool,
+        show_filters: bool,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let weak_workspace = cx.entity().downgrade();
+        let entity = cx
+            .new(|cx| ProjectSearch::new(workspace.project().clone(), weak_workspace.clone(), cx));
+        let search = cx.new(|cx| ProjectSearchView::new(weak_workspace, entity, window, cx, None));
+        workspace.add_item_to_active_pane(Box::new(search.clone()), None, true, window, cx);
+        search.update(cx, |search, cx| {
+            search.search_options = options;
+            search.replace_enabled = show_replace;
+            search.filters_enabled = show_filters || !include.is_empty() || !exclude.is_empty();
+            search
+                .query_editor
+                .update(cx, |editor, cx| editor.set_text(query.clone(), window, cx));
+            search.replacement_editor.update(cx, |editor, cx| {
+                editor.set_text(replacement, window, cx)
+            });
+            search
+                .included_files_editor
+                .update(cx, |editor, cx| editor.set_text(include, window, cx));
+            search
+                .excluded_files_editor
+                .update(cx, |editor, cx| editor.set_text(exclude, window, cx));
+            if !query.is_empty() {
+                search.search(SearchMode::Manual, cx);
+            }
+            search.focus_query_editor(window, cx);
         });
     }
 

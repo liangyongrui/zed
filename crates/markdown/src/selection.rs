@@ -27,6 +27,7 @@ fn is_inline_span_tag(tag: &MarkdownTag) -> bool {
             | MarkdownTag::Strikethrough
             | MarkdownTag::Superscript
             | MarkdownTag::Subscript
+            | MarkdownTag::Highlight
             | MarkdownTag::Link { .. }
     )
 }
@@ -39,6 +40,7 @@ fn is_inline_span_tag_end(tag: &MarkdownTagEnd) -> bool {
             | MarkdownTagEnd::Strikethrough
             | MarkdownTagEnd::Superscript
             | MarkdownTagEnd::Subscript
+            | MarkdownTagEnd::Highlight
             | MarkdownTagEnd::Link
     )
 }

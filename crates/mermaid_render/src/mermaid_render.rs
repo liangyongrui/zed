@@ -23,28 +23,52 @@ pub struct MermaidTheme {
 }
 
 impl MermaidTheme {
+    pub(crate) fn normalized_font_families(&self) -> Vec<&str> {
+        let mut fonts: Vec<&str> = self
+            .font_family
+            .split(',')
+            .map(|name| name.trim().trim_matches(['"', '\'']))
+            .filter(|name| {
+                !name.is_empty()
+                    && !name.starts_with('.')
+                    && !name.eq_ignore_ascii_case("system-ui")
+                    && name.chars().count() <= 64
+                    && !name.chars().any(char::is_control)
+            })
+            .collect();
+
+        for fallback in [
+            "Helvetica Neue",
+            "PingFang SC",
+            "Hiragino Sans GB",
+            "IBM Plex Sans",
+            "sans-serif",
+        ] {
+            if fonts.len() >= 8 {
+                break;
+            }
+            if !fonts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(fallback))
+            {
+                fonts.push(fallback);
+            }
+        }
+        fonts.truncate(8);
+        fonts
+    }
+
+    pub(crate) fn normalized_font_family_string(&self) -> String {
+        self.normalized_font_families().join(", ")
+    }
+
     fn selection(&self) -> Result<ThemeSelection> {
         let appearance = if self.dark_mode {
             Appearance::Dark
         } else {
             Appearance::Light
         };
-        // Theme v2 accepts up to eight family names, each at most 64 characters.
-        let mut fonts: Vec<_> = self
-            .font_family
-            .split(',')
-            .map(|name| name.trim().trim_matches(['"', '\'']))
-            .filter(|name| {
-                !name.is_empty()
-                    && name.chars().count() <= 64
-                    && !name.chars().any(char::is_control)
-            })
-            .take(7)
-            .collect();
-        if fonts.is_empty() {
-            fonts.push("system-ui");
-        }
-        fonts.push("sans-serif");
+        let fonts = self.normalized_font_families();
 
         let document = serde_json::json!({
             "schema_version": 2,
@@ -164,6 +188,22 @@ mod tests {
                 "expected a cycle-related error, got: {message}"
             );
         }
+    }
+
+    #[test]
+    fn cjk_flowchart_normalizes_system_ui_font_and_renders() {
+        let theme = MermaidTheme {
+            font_family: ".SystemUIFont, system-ui".to_string(),
+            ..MermaidTheme::default()
+        };
+        assert!(!theme.normalized_font_family_string().contains(".SystemUIFont"));
+        assert!(theme.normalized_font_family_string().contains("PingFang SC"));
+
+        let source = "flowchart LR\n  A[开始需求] --> B{是否评审通过}\n  B -->|通过| C[开发上线]\n  B -->|打回| A";
+        let svg = render_to_svg(source, &theme, &svg_renderer())
+            .expect("CJK mermaid flowchart should render to SVG");
+        assert!(!svg.contains(".SystemUIFont"));
+        parse_svg(&svg);
     }
 
     fn svg_renderer() -> SvgRenderer {

@@ -13,9 +13,10 @@ use git::{
     blame::Blame,
     repository::{
         AskPassDelegate, Branch, CommitData, CommitDataReader, CommitDetails, CommitOptions,
-        CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets, GRAPH_CHUNK_SIZE,
-        GitAccess, GitRepository, InitialGraphCommitData, LogOrder, LogSource, PushOptions,
-        RefEdit, Remote, RepoPath, ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
+        ConflictStages, CreateWorktreeTarget, FetchOptions, FileHistoryChangedFileSets,
+        GRAPH_CHUNK_SIZE, GitAccess, GitOperationKind, GitRepository, InitialGraphCommitData,
+        LogOrder, LogSource, PushOptions, RebasePlanEntry, RebaseStep, RefEdit, Remote, RepoPath,
+        ResetMode, SearchCommitArgs, Worktree, commit_hash_search_query,
         original_repo_path_from_common_dir,
     },
     stash::GitStash,
@@ -88,6 +89,14 @@ pub struct FakeGitRepositoryState {
     pub commit_data: HashMap<Oid, FakeCommitDataEntry>,
     pub stash_entries: GitStash,
     pub fetches: Arc<Mutex<Vec<FetchOptions>>>,
+    pub pushes: Arc<Mutex<Vec<(String, String, String)>>>,
+    pub cherry_picks: Arc<Mutex<Vec<Oid>>>,
+    pub reverts: Arc<Mutex<Vec<Oid>>>,
+    pub conflict_stages: HashMap<RepoPath, ConflictStages>,
+    pub active_operation: Option<GitOperationKind>,
+    pub rebase_plan: Vec<RebasePlanEntry>,
+    pub started_rebases: Arc<Mutex<Vec<(String, Vec<RebaseStep>)>>>,
+    pub operation_actions: Arc<Mutex<Vec<String>>>,
     pub commit_template: Option<GitCommitTemplate>,
     pub blob_read_gate: Option<FakeBlobReadGate>,
 }
@@ -122,6 +131,14 @@ impl FakeGitRepositoryState {
             commit_history: Vec::new(),
             stash_entries: Default::default(),
             fetches: Arc::default(),
+            pushes: Arc::default(),
+            cherry_picks: Arc::default(),
+            reverts: Arc::default(),
+            conflict_stages: HashMap::default(),
+            active_operation: None,
+            rebase_plan: Vec::new(),
+            started_rebases: Arc::default(),
+            operation_actions: Arc::default(),
             commit_template: None,
         }
     }
@@ -472,7 +489,9 @@ impl GitRepository for FakeGitRepository {
         mode: ResetMode,
         _env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>> {
-        self.with_state_async(true, move |state| {
+        let fs = self.fs.clone();
+        let workdir_path = self.dot_git_path.parent().unwrap().to_path_buf();
+        let restored = self.with_state_async(true, move |state| {
             let pop_count = if commit == "HEAD~" || commit == "HEAD^" {
                 1
             } else if let Some(suffix) = commit.strip_prefix("HEAD~") {
@@ -501,17 +520,171 @@ impl GitRepository for FakeGitRepository {
             let snapshot = state.commit_history[target_index].clone();
             state.commit_history.truncate(target_index);
 
-            match mode {
+            let files_to_restore = match mode {
                 ResetMode::Soft => {
                     state.head_contents = snapshot.head_contents;
+                    None
                 }
                 ResetMode::Mixed => {
                     state.head_contents = snapshot.head_contents;
                     state.index_contents = state.head_contents.clone();
+                    None
                 }
-            }
+                ResetMode::Hard => {
+                    let old_paths: Vec<RepoPath> = state
+                        .head_contents
+                        .keys()
+                        .chain(state.index_contents.keys())
+                        .cloned()
+                        .collect();
+                    state.head_contents = snapshot.head_contents;
+                    state.index_contents = state.head_contents.clone();
+                    Some((old_paths, state.head_contents.clone()))
+                }
+            };
 
             state.refs.insert("HEAD".into(), snapshot.sha);
+            Ok(files_to_restore)
+        });
+        async move {
+            if let Some((old_paths, target_contents)) = restored.await? {
+                for old_path in old_paths {
+                    if !target_contents.contains_key(&old_path) {
+                        crate::Fs::remove_file(
+                            &*fs,
+                            &workdir_path.join(old_path.as_std_path()),
+                            crate::RemoveOptions {
+                                recursive: false,
+                                ignore_if_not_exists: true,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+                for (path, content) in target_contents {
+                    fs.write_file_internal(workdir_path.join(path.as_std_path()), content, false)?;
+                }
+            }
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn cherry_pick(
+        &self,
+        commit: Oid,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            state.cherry_picks.lock().push(commit);
+            let next_sha = format!("cherry-pick-{}", commit.display_short());
+            let prev_head = state
+                .refs
+                .get("HEAD")
+                .cloned()
+                .unwrap_or_else(|| "HEAD".to_string());
+            state.commit_history.push(FakeCommitSnapshot {
+                sha: prev_head,
+                head_contents: state.head_contents.clone(),
+                index_contents: state.index_contents.clone(),
+            });
+            state.refs.insert("HEAD".into(), next_sha);
+            Ok(())
+        })
+    }
+
+    fn revert(
+        &self,
+        commit: Oid,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            state.reverts.lock().push(commit);
+            let next_sha = format!("revert-{}", commit.display_short());
+            let prev_head = state
+                .refs
+                .get("HEAD")
+                .cloned()
+                .unwrap_or_else(|| "HEAD".to_string());
+            state.commit_history.push(FakeCommitSnapshot {
+                sha: prev_head,
+                head_contents: state.head_contents.clone(),
+                index_contents: state.index_contents.clone(),
+            });
+            state.refs.insert("HEAD".into(), next_sha);
+            Ok(())
+        })
+    }
+
+    fn load_conflict_stages(&self, path: RepoPath) -> BoxFuture<'_, Result<ConflictStages>> {
+        self.with_state_async(false, move |state| {
+            Ok(state
+                .conflict_stages
+                .get(&path)
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+
+    fn active_operation(&self) -> BoxFuture<'_, Result<Option<GitOperationKind>>> {
+        self.with_state_async(false, |state| Ok(state.active_operation.clone()))
+    }
+
+    fn load_rebase_plan(&self, _onto: String) -> BoxFuture<'_, Result<Vec<RebasePlanEntry>>> {
+        self.with_state_async(false, |state| Ok(state.rebase_plan.clone()))
+    }
+
+    fn start_interactive_rebase(
+        &self,
+        onto: String,
+        steps: Vec<RebaseStep>,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, move |state| {
+            state.started_rebases.lock().push((onto, steps));
+            Ok(())
+        })
+    }
+
+    fn rebase_continue(&self, _env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, |state| {
+            state
+                .operation_actions
+                .lock()
+                .push("rebase_continue".to_string());
+            state.active_operation = None;
+            Ok(())
+        })
+    }
+
+    fn rebase_skip(&self, _env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, |state| {
+            state
+                .operation_actions
+                .lock()
+                .push("rebase_skip".to_string());
+            Ok(())
+        })
+    }
+
+    fn rebase_abort(&self, _env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, |state| {
+            state
+                .operation_actions
+                .lock()
+                .push("rebase_abort".to_string());
+            state.active_operation = None;
+            Ok(())
+        })
+    }
+
+    fn merge_abort(&self, _env: Arc<HashMap<String, String>>) -> BoxFuture<'_, Result<()>> {
+        self.with_state_async(true, |state| {
+            state
+                .operation_actions
+                .lock()
+                .push("merge_abort".to_string());
+            state.active_operation = None;
             Ok(())
         })
     }
@@ -1347,15 +1520,21 @@ impl GitRepository for FakeGitRepository {
 
     fn push(
         &self,
-        _branch: String,
-        _remote_branch: String,
-        _remote: String,
+        branch: String,
+        remote_branch: String,
+        remote: String,
         _options: Option<PushOptions>,
         _askpass: AskPassDelegate,
         _env: Arc<HashMap<String, String>>,
         _cx: AsyncApp,
     ) -> BoxFuture<'_, Result<git::repository::RemoteCommandOutput>> {
-        unimplemented!()
+        self.with_state_async(true, move |state| {
+            state.pushes.lock().push((branch, remote_branch, remote));
+            Ok(git::repository::RemoteCommandOutput {
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        })
     }
 
     fn pull(
@@ -1400,11 +1579,20 @@ impl GitRepository for FakeGitRepository {
     }
 
     fn get_push_remote(&self, _branch: String) -> BoxFuture<'_, Result<Option<Remote>>> {
-        unimplemented!()
+        future::ready(Ok(None)).boxed()
     }
 
-    fn get_branch_remote(&self, _branch: String) -> BoxFuture<'_, Result<Option<Remote>>> {
-        unimplemented!()
+    fn get_branch_remote(&self, branch: String) -> BoxFuture<'_, Result<Option<Remote>>> {
+        self.with_state_async(false, move |state| {
+            let remote = state
+                .branch_upstreams
+                .get(&branch)
+                .and_then(|upstream| upstream.remote_name())
+                .map(|name| Remote {
+                    name: name.to_owned().into(),
+                });
+            Ok(remote)
+        })
     }
 
     fn check_for_pushed_commit(&self) -> BoxFuture<'_, Result<Vec<gpui::SharedString>>> {
@@ -1654,13 +1842,28 @@ impl GitRepository for FakeGitRepository {
         request_tx: Sender<Oid>,
     ) -> BoxFuture<'_, Result<()>> {
         async move {
-            let hash_query = commit_hash_search_query(search_args.query.as_str())
+            let has_text_query = !search_args.query.trim().is_empty();
+            let hash_query = has_text_query
+                .then(|| commit_hash_search_query(search_args.query.as_str()))
+                .flatten()
                 .map(|query| query.to_ascii_lowercase());
             let message_query = if search_args.case_sensitive {
                 search_args.query.to_string()
             } else {
                 search_args.query.to_lowercase()
             };
+            let author_query = search_args
+                .author
+                .as_deref()
+                .map(str::trim)
+                .filter(|author| !author.is_empty())
+                .map(|author| {
+                    if search_args.case_sensitive {
+                        author.to_string()
+                    } else {
+                        author.to_lowercase()
+                    }
+                });
 
             let matching_shas = self.fs.with_git_state(&self.dot_git_path, false, |state| {
                 state
@@ -1670,12 +1873,29 @@ impl GitRepository for FakeGitRepository {
                         let FakeCommitDataEntry::Success(commit_data) = entry else {
                             return None;
                         };
+                        if let Some(ref author_query) = author_query {
+                            let author_haystack = if search_args.case_sensitive {
+                                format!("{} <{}>", commit_data.author_name, commit_data.author_email)
+                            } else {
+                                format!(
+                                    "{} <{}>",
+                                    commit_data.author_name.to_lowercase(),
+                                    commit_data.author_email.to_lowercase()
+                                )
+                            };
+                            if !author_haystack.contains(author_query) {
+                                return None;
+                            }
+                        }
                         if let Some(hash_query) = hash_query.as_ref() {
                             return sha
                                 .to_string()
                                 .to_ascii_lowercase()
                                 .starts_with(hash_query)
                                 .then_some(*sha);
+                        }
+                        if !has_text_query {
+                            return Some(*sha);
                         }
                         let message = if search_args.case_sensitive {
                             commit_data.message.to_string()

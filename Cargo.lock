@@ -7138,6 +7138,7 @@ dependencies = [
  "menu",
  "multi_buffer",
  "notifications",
+ "paths",
  "picker",
  "pretty_assertions",
  "project",
@@ -8777,6 +8778,7 @@ dependencies = [
  "file_icons",
  "fs",
  "gpui",
+ "image",
  "language",
  "log",
  "menu",
@@ -10669,6 +10671,7 @@ dependencies = [
  "log",
  "managed_resources",
  "markup5ever_rcdom",
+ "math_render",
  "mermaid_render",
  "pulldown-cmark 0.13.6",
  "settings",
@@ -10697,6 +10700,7 @@ dependencies = [
  "project",
  "serde_json",
  "settings",
+ "task",
  "theme",
  "theme_settings",
  "ui",
@@ -10754,6 +10758,16 @@ name = "matchit"
 version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e7465ac9959cc2b1404e8e2367b43684a6d13790fe23056cc8c6c5a6b7bcb94"
+
+[[package]]
+name = "math_render"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "assets",
+ "gpui",
+ "usvg",
+]
 
 [[package]]
 name = "maybe-owned"

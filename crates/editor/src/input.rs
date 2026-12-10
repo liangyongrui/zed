@@ -642,7 +642,20 @@ impl Editor {
                                     &buffer,
                                     language,
                                     &mut newline_config,
-                                );
+                                )
+                                .or_else(|| {
+                                    buffer
+                                        .language_at(start)
+                                        .is_some_and(|lang| lang.name() == "Markdown")
+                                        .then(|| {
+                                            markdown_blockquote_delimiter_for_newline(
+                                                &start_point,
+                                                &buffer,
+                                                &mut newline_config,
+                                            )
+                                        })
+                                        .flatten()
+                                });
                             }) {
                                 delimiter = Some(list_delimiter);
                             }
@@ -2784,6 +2797,65 @@ fn list_delimiter_for_newline(
     }
 
     None
+}
+
+fn markdown_blockquote_delimiter_for_newline(
+    start_point: &Point,
+    buffer: &MultiBufferSnapshot,
+    newline_config: &mut NewlineConfig,
+) -> Option<Arc<str>> {
+    let (snapshot, range) = buffer.buffer_line_for_row(MultiBufferRow(start_point.row))?;
+    let line: String = snapshot.text_for_range(range).collect();
+    let trimmed_start = line.trim_start_matches([' ', '\t']);
+    let leading_ws_len = line.len() - trimmed_start.len();
+
+    if !trimmed_start.starts_with('>') {
+        return None;
+    }
+
+    // Parse one or more `>` blockquote markers with optional spaces between them (e.g. `> `, `> > `).
+    let mut rest = trimmed_start;
+    let mut quote_depth = 0usize;
+    while let Some(after_gt) = rest.strip_prefix('>') {
+        quote_depth += 1;
+        rest = after_gt.strip_prefix(' ').unwrap_or(after_gt);
+    }
+    if quote_depth == 0 {
+        return None;
+    }
+
+    let prefix_end_col = line.len() - rest.len();
+    let cursor_col = start_point.column as usize;
+    if cursor_col < leading_ws_len + 1 {
+        return None;
+    }
+
+    if rest.trim().is_empty() && cursor_col >= prefix_end_col {
+        *newline_config = NewlineConfig::ClearCurrentLine;
+        return None;
+    }
+
+    let mut continuation = String::with_capacity(quote_depth * 2 + 6);
+    for _ in 0..quote_depth {
+        continuation.push_str("> ");
+    }
+
+    // Also continue a list item nested inside a blockquote (e.g. `> - item` or `> - [ ] task`).
+    if let Some(after_task) = rest
+        .strip_prefix("- [ ] ")
+        .or_else(|| rest.strip_prefix("- [x] "))
+        .or_else(|| rest.strip_prefix("- [X] "))
+    {
+        if !after_task.trim().is_empty() && cursor_col >= prefix_end_col + 6 {
+            continuation.push_str("- [ ] ");
+        }
+    } else if let Some(bullet) = ["- ", "* ", "+ "].into_iter().find(|b| rest.starts_with(b)) {
+        if !rest[bullet.len()..].trim().is_empty() && cursor_col >= prefix_end_col + bullet.len() {
+            continuation.push_str(bullet);
+        }
+    }
+
+    Some(continuation.into())
 }
 
 impl EntityInputHandler for Editor {

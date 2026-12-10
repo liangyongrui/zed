@@ -640,11 +640,26 @@
     },
   },
   {
-    "context": "Editor && extension == md",
+    "context": "Editor && (extension == md || language_name == Markdown)",
     "use_key_equivalents": true,
     "bindings": {
       "cmd-k v": "markdown::OpenPreviewToTheSide",
       "cmd-shift-v": "markdown::OpenPreview",
+    },
+  },
+  {
+    "context": "Editor && mode == full && language_name == Markdown",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-b": "markdown::ToggleBold",
+      "cmd-i": "markdown::ToggleItalic",
+      "alt-shift-5": "markdown::ToggleStrikethrough",
+      "alt-cmd-e": "markdown::ToggleInlineCode",
+      "alt-cmd-k": "markdown::InsertLink",
+      "alt-enter": "markdown::ToggleTaskCheckbox",
+      "cmd-shift-.": "markdown::ToggleBlockQuote",
+      "alt-cmd-=": "markdown::IncreaseHeadingLevel",
+      "alt-cmd--": "markdown::DecreaseHeadingLevel",
     },
   },
   {
@@ -653,6 +668,20 @@
     "bindings": {
       "cmd-k v": "svg::OpenPreviewToTheSide",
       "cmd-shift-v": "svg::OpenPreview",
+    },
+  },
+  {
+    "context": "PdfViewer",
+    "use_key_equivalents": true,
+    "bindings": {
+      "cmd-=": "pdf_viewer::ZoomIn",
+      "cmd-+": "pdf_viewer::ZoomIn",
+      "cmd--": "pdf_viewer::ZoomOut",
+      "cmd-0": "pdf_viewer::ResetZoom",
+      "left": "pdf_viewer::PrevPage",
+      "right": "pdf_viewer::NextPage",
+      "pageup": "pdf_viewer::PrevPage",
+      "pagedown": "pdf_viewer::NextPage",
     },
   },
   {

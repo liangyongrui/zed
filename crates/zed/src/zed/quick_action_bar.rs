@@ -679,11 +679,33 @@ impl Render for QuickActionBar {
                 })
         };
 
+        let timeline_button = self
+            .active_item
+            .as_ref()
+            .and_then(|item| item.project_path(cx))
+            .and_then(|_| self.active_editor())
+            .map(|editor_entity| {
+                let focus_handle = editor_entity.focus_handle(cx);
+                QuickActionBarButton::new(
+                    "open-file-timeline",
+                    IconName::HistoryRerun,
+                    false,
+                    Box::new(git::OpenFileTimeline),
+                    focus_handle.clone(),
+                    "Open File Timeline (Git + Local History)",
+                    move |_, window, cx| {
+                        window.focus(&focus_handle, cx);
+                        window.dispatch_action(Box::new(git::OpenFileTimeline), cx);
+                    },
+                )
+            });
+
         h_flex()
             .id("quick action bar")
             .gap(DynamicSpacing::Base01.rems(cx))
             .children(self.render_repl_menu(cx))
             .children(self.render_preview_button(cx))
+            .children(timeline_button)
             .children(search_button)
             .children(code_actions_dropdown)
             .children(editor_selections_dropdown)

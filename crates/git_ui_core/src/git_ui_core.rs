@@ -115,3 +115,29 @@ pub fn open_file_history(
     };
     opener(workspace, path, window, cx);
 }
+
+struct FileTimelineOpenerGlobal(Rc<FileHistoryOpener>);
+
+impl Global for FileTimelineOpenerGlobal {}
+
+pub fn set_file_timeline_opener(
+    opener: impl Fn(&mut Workspace, &ProjectPath, &mut Window, &mut Context<Workspace>) + 'static,
+    cx: &mut App,
+) {
+    cx.set_global(FileTimelineOpenerGlobal(Rc::new(opener)));
+}
+
+pub fn open_file_timeline(
+    workspace: &mut Workspace,
+    path: &ProjectPath,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(opener) = cx
+        .try_global::<FileTimelineOpenerGlobal>()
+        .map(|opener| opener.0.clone())
+    else {
+        return;
+    };
+    opener(workspace, path, window, cx);
+}
